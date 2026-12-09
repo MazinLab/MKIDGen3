@@ -52,3 +52,47 @@ def test_drop_counters_fields_and_read_order():
 def test_queue_status_fields():
     drv, _ = _driver({24: 0x40 | (65 << 8) | (9 << 16)})
     assert drv.queue_status == dict(depth=64, high_water=(65, 9))
+
+
+# --- register table ---------------------------------------------------------
+
+def test_register_table_is_public_and_the_private_name_is_an_alias():
+    from mkidgen3.drivers import triggerv2
+    assert triggerv2._Reg is triggerv2.TriggerRegisters
+    assert triggerv2.TriggerRegisters.DMA_DEBUG == 8
+
+
+def test_register_offsets_match_the_gateware_csr_map():
+    """Word offsets against rtl/mkidaranth/integration.v.json, if present."""
+    import json
+    from pathlib import Path
+
+    import pytest
+
+    from mkidgen3.drivers.triggerv2 import TriggerRegisters as R
+
+    path = (Path(__file__).resolve().parents[2] / 'Gen3builds' / 'rtl'
+            / 'mkidaranth' / 'integration.v.json')
+    if not path.is_file():
+        pytest.skip(f'{path} not available')
+    start = {'/'.join(part[0] for part in entry['path']): entry['start']
+             for entry in json.loads(path.read_text())}
+    assert start['Trigger/ChunkSampler'] == R.CHUNK_SAMPLER
+    assert start['Trigger/TriggerControl'] == R.TRIGGER_CONTROL
+    assert start['Trigger/PostageControl'] == R.POSTAGE_CONTROL
+    assert start['Trigger/ValveControl'] == R.VALVE_CONTROL
+    assert start['Trigger/ValveStatus'] == R.VALVE_STATUS
+    assert start['Trigger/InterruptStatus'] == R.INTERRUPT_STATUS
+    assert start['Trigger/InterruptEnable'] == R.INTERRUPT_ENABLE
+    assert start['Trigger/BaselineControl'] == R.BASELINE_CONTROL
+    assert start['Trigger/BaselineHoldoff'] == R.BASELINE_HOLDOFF
+    assert start['Trigger/BaselineRead'] == R.BASELINE_READ
+    assert start['Trigger/BaselineValue'] == R.BASELINE_VALUE
+    assert start['Trigger/RecordVersion'] == R.RECORD_VERSION
+    assert start['Trigger/DropCounters'] == R.DROP_COUNTERS
+    assert start['Trigger/QueueStatus'] == R.QUEUE_STATUS
+    for bank, base in (('TriggerDMA', R.TRIG_DMA), ('PostageDMA', R.POSTAGE_DMA)):
+        assert start[f'{bank}/AddressFIFO'] == base + R.DMA_ADDRESS_FIFO
+        assert start[f'{bank}/DMAControl'] == base + R.DMA_CONTROL
+        assert start[f'{bank}/InputFIFO'] == base + R.DMA_INPUT_FIFO
+        assert start[f'{bank}/Debug'] == base + R.DMA_DEBUG

@@ -341,8 +341,13 @@ class CaptureTimeout(TimeoutError):
         self.stamps = stamps
 
 
-class _Reg:
-    """Word offsets (into the s_axi_ctrl bank) from the amaranth CSR map."""
+class TriggerRegisters:
+    """Word offsets (into the s_axi_ctrl bank) from the amaranth CSR map.
+
+    32-bit words; multiply by 4 for the byte offset read()/write() take.
+    Generated map: rtl/mkidaranth/integration.v.json in the gateware tree.
+    ``_Reg`` is the older, private name for this class and stays as an alias.
+    """
     CHUNK_SAMPLER = 0        # 4 words: chunk_header, 121 bits, READ HAS SIDE EFFECTS
     TRIGGER_CONTROL = 4      # 2 words: input_gate[0], config[37:1]
     POSTAGE_CONTROL = 6      # 2 words
@@ -367,6 +372,9 @@ class _Reg:
     DMA_CONTROL = 4          # buffer_size[23:0], flush[24], fault[25]
     DMA_INPUT_FIFO = 6       # 2 words
     DMA_DEBUG = 8            # 2 words
+
+
+_Reg = TriggerRegisters
 
 
 class ValvePosition:
