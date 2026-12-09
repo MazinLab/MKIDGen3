@@ -118,14 +118,23 @@ SENTINEL_U64 = np.uint64(0xffff_ffff_ffff_ffff)
 #
 # POSTAGE_PRETRIGGER is counted from the trigger's decision, not from the
 # pulse: a stamp starts 8 visits before the visit on which the trigger
-# flagged the channel. The trigger works on the matched filter output, which
-# is later than the IQ stream the stamp is cut from by the delay of the
-# programmed filter plus a few visits of fixed pipeline. So the pulse edge
-# sits 8 + that delay into the stamp. With the unity bank (unit coefficient
-# on the last of the 30 taps) and thresholds at mid level it measured 41.0
-# visits on board B on 2026-12-09, the same on the rev1208 and tablepack
-# builds, which leaves about 40 quiet samples of baseline ahead of the pulse.
-# A different coefficient bank moves it. NOTE (gateware limitation): the per-stamp metadata (bin/cycle/read)
+# flagged the channel, and it flags when the event is finalized, one visit
+# after the peak of the matched filter output. That is later than the pulse
+# edge in the IQ stream the stamp is cut from, by the delay of the phase
+# halfband (8.5 visits), the delay of the programmed matched filter, and
+# two or three visits to pass the peak. With the unity bank that is about
+# 11 visits, so the stamp starts about 3 visits AFTER the edge that fired the
+# trigger, and the edge itself is not in the stamp. A longer filter delay
+# moves the start later still.
+#
+# Board B, 2026-12-09: a comb with a 20 visit notch every 64 visits showed
+# the notch start 41.0 visits into the stamp. That is the NEXT notch, not
+# the one that triggered: the channels triggered on the notch end, the next
+# notch starts 44 visits later, and 44 - 11 + 8 = 41. A channel that
+# triggered on the notch start showed the next one at 64 - 11 + 8 = 61.
+# (An earlier version of this comment read the 41 as lead in ahead of the
+# pulse. That cannot be: the stamp would have to start before the trigger
+# knew of the pulse by more than its 8 visits.) NOTE (gateware limitation): the per-stamp metadata (bin/cycle/read)
 # is generated in the RTL but never routed to memory, so stamps in a capture
 # carry no channel labels.
 POSTAGE_SAMPLES = 128
@@ -1022,11 +1031,11 @@ class TriggerSubsystemV2(DefaultIP):
         fires. Returns a complex64 array of shape (n_captured, 128).
 
         The stamp starts POSTAGE_PRETRIGGER (8) visits before the visit on
-        which the trigger flagged the channel. That is not 8 visits before
-        the pulse: the trigger sees the pulse through the matched filter,
-        later than the IQ stream by the filter's delay, so the pulse edge
-        lands that much further in (41 visits with the unity bank; see the
-        note at POSTAGE_PRETRIGGER).
+        which the trigger flagged the channel. The trigger flags later than
+        the pulse edge appears in the IQ stream, by about 11 visits with the
+        unity bank and more with a longer matched filter, so the stamp
+        starts a few visits AFTER the edge that fired it and does not
+        contain that edge (see the note at POSTAGE_PRETRIGGER).
 
         bins: a channel number or a sequence of them, at most 4 per lane
         (lane = bin % 2). GATEWARE
