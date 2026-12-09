@@ -1,8 +1,15 @@
+import pytest
+
+# server.waveform pulls in the IF board driver (pyserial), util (pyzmq,
+# pyyaml) and matplotlib at import. Without them this module is skipped
+# rather than aborting collection for the whole directory.
+for _name in ('serial', 'zmq', 'yaml', 'matplotlib'):
+    pytest.importorskip(_name)
+
 from mkidgen3.server.waveform import WaveformFactory, FreqlistWaveform
 import numpy as np
 from mkidgen3.system_parameters import DAC_SAMPLE_RATE, DAC_FREQ_RES, DAC_LUT_SIZE
 import scipy.signal as sig
-import pytest
 
 test_wvfms = [WaveformFactory(frequencies=[200e6, 400e6 + 7812.5], amplitudes=[2, 3], compute=True),
               WaveformFactory(n_uniform_tones=2048, compute=True),

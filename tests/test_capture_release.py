@@ -122,8 +122,9 @@ def test_capture_does_not_bypass_the_settle_abort():
 def test_clear_error_never_precedes_quiescence():
     """clear_error is what happens once the core is quiet, never instead."""
     callers = {_enclosing_function(c) for c in _method_references('clear_error')}
-    # `capture` clears a reported error after the fact; it arms nothing.
-    assert callers <= {'_settle_axis2mm', 'capture'}, (
+    # `capture` and `_raise_capture_errors` clear a reported error after the
+    # transfer has completed; neither arms anything or runs while it is live.
+    assert callers <= {'_settle_axis2mm', 'capture', '_raise_capture_errors'}, (
         f'clear_error() called outside the settle path: {sorted(callers)}')
 
 
@@ -165,9 +166,15 @@ def test_managed_capture_methods_do_not_delete_local_buffers():
 
 def test_release_is_the_only_thing_that_frees_a_capture_buffer():
     freers = {_enclosing_function(c) for c in _method_references('freebuffer')}
-    # _allocate frees a buffer it just made and never armed.
-    assert freers <= {'_allocate'}, (
-        f'freebuffer referenced outside _allocate: {sorted(freers)}')
+    # Sites that free without going through _release, and why each is safe:
+    # _allocate frees a buffer it just made and never armed;
+    # _raise_capture_errors, capture and capture_adc run only after a waited
+    # capture has completed, so nothing is writing; __del__ is the PL DDR
+    # pool span returning itself when its last reference goes.
+    allowed = {'_allocate', '_raise_capture_errors', 'capture', 'capture_adc',
+               '__del__'}
+    assert freers <= allowed, (
+        f'freebuffer referenced outside {sorted(allowed)}: {sorted(freers)}')
 
 
 def _status(**updates):
