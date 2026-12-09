@@ -56,25 +56,37 @@ class RFDCHierarchy(DefaultHierarchy):
         return True
 
     def enable_mts(self, dac=True, adc=False):
-        """Synchronizes all active ADC and DAC tiles
+        """Synchronizes the active DAC tiles, and the ADC tile if asked
 
         Parameters
         ----------
         dac : Boolean
             Enables MTS on the DAC
         adc : Boolean
-            Enables MTS on the ADC
+            Enables MTS on the ADC. Off by default and NOT YET SEEN WORKING
+            ON A BOARD (2026-12-09): no caller has ever passed adc=True.
+
+        Returns what the sync left in the converter's configuration, as
+        mts_results does. A sync that fails raises RuntimeError from xrfdc
+        with the library's own output in the message.
+
+        The design enables ADC tile 0 alone, with multi tile sync, and DAC
+        tiles 0 and 2. This method used to name ADC tiles 0 and 2 with tile 2
+        as the reference, a tile the design does not have, so the ADC branch
+        could not have worked. One ADC tile has nothing to align with, but
+        the sync still fixes its latency against SYSREF from one start to
+        the next.
         """
         if not (dac or adc):
             return
 
         if get_board_name() == "RFSoC4x2":
             self.ACTIVE_DAC_TILES = 0b0101
-            self.ACTIVE_ADC_TILES = 0b0101
+            self.ACTIVE_ADC_TILES = 0b0001
             self.MAX_DAC_TILES = 4
             self.MAX_ADC_TILES = 4
             self.DAC_REF_TILE = 2
-            self.ADC_REF_TILE = 2
+            self.ADC_REF_TILE = 0
         else:
             raise NotImplementedError(f"{get_board_name()} MTS Not Supported")
 
@@ -85,6 +97,26 @@ class RFDCHierarchy(DefaultHierarchy):
 
         self.init_tile_sync(dac=dac, adc=adc)
         self.sync_tiles(dac=dac, adc=adc)
+        return self.mts_results(dac=dac, adc=adc)
+
+    def mts_results(self, dac=True, adc=False):
+        """What the last multi tile sync left in the converter's configuration.
+
+        {'dac': {...}, 'adc': {...}} with an entry for each converter asked
+        for: 'tiles' (bit mask), 'ref_tile', 'target_latency', and 'latency'
+        and 'offset', one value per tile as the sync measured and applied
+        them. Compare 'latency' between loads to see whether the converters
+        came up the same way.
+        """
+        out = {}
+        for name, wanted, config in (('dac', dac, self.rfdc.mts_dac_config),
+                                     ('adc', adc, self.rfdc.mts_adc_config)):
+            if wanted:
+                out[name] = {'tiles': int(config.Tiles), 'ref_tile': int(config.RefTile),
+                             'target_latency': int(config.Target_Latency),
+                             'latency': [int(v) for v in config.Latency],
+                             'offset': [int(v) for v in config.Offset]}
+        return out
 
     def init_tile_sync(self, reset_clockwiz=False, dac=True, adc=True):
         """Initilizes the ADCs and DACs for MTS
@@ -133,9 +165,11 @@ class RFDCHierarchy(DefaultHierarchy):
                 if (bitvector & 0x1):
                     self.rfdc.dac_tiles[n].Reset()
                 bitvector = bitvector >> 1
-        # Reset ADC FIFO of only user selected tiles - restarts MTS engine
+        # Reset ADC FIFO of only user selected tiles - restarts MTS engine.
+        # Off, then on: this was range(0, 1), which turned the FIFO off and
+        # left it off.
         if adc:
-            for toggleValue in range(0, 1):
+            for toggleValue in range(0, 2):
                 bitvector = self.ACTIVE_ADC_TILES
                 for n in range(self.MAX_ADC_TILES):
                     if (bitvector & 0x1):
