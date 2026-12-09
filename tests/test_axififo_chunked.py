@@ -1,9 +1,10 @@
-"""The v3 FIR commit vector must cross the 512-deep TX FIFO in chunks.
+"""The FIR commit vector crosses the TX FIFO in chunks.
 
-The hardware FIFO (C_TX_FIFO_DEPTH=512, PG080) tops out at 508 words of
-vacancy, and fir_config_packet(3) is 512 words: a single-frame tx fails
-deterministically on every v3 commit, which is exactly how the ipfA
-bring-up found it on 2026-08-11.
+fir_config_packet() is 512 words. A 512-deep FIFO (PG080) tops out at 508
+words of vacancy, so a single-frame tx failed deterministically on every
+commit, which is how the ipfA bring-up found it on 2026-08-11. The FIFO of
+the supported build is 1024 deep; the chunked path is kept because it is the
+one proven on hardware, and these tests model the tighter 512-deep case.
 """
 import pathlib
 import importlib
@@ -63,13 +64,6 @@ def test_last_bytes_lands_only_on_the_final_frame():
     assert [(frame.size, lb) for frame, _, lb in fifo.frames] == [
         (256, 4), (44, 2)
     ]
-
-
-def test_v2_vector_still_goes_out_as_a_single_frame():
-    fifo = FakeFifo()
-    packet = fir_config_packet(2)
-    fifo.tx_chunked(packet, destination=FIR_CONFIG_TDEST)
-    assert [frame.size for frame, _, _ in fifo.frames] == [256]
 
 
 def test_a_consumer_that_never_drains_raises_instead_of_hanging():

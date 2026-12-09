@@ -54,9 +54,11 @@ class AxisFIFO(DefaultIP):
         """Send one logical packet as multiple FIFO frames, polling for room.
 
         For packets larger than the FIFO's usable vacancy (depth - 4 words,
-        PG080) a single ``tx`` can never succeed: the 512-deep TX FIFO tops
-        out at 508 words of vacancy, and the v3 FIR commit vector is 512
-        words. Each slice goes out as its own frame (its own TLR write, so
+        PG080) a single ``tx`` can never succeed: a 512-deep TX FIFO tops
+        out at 508 words of vacancy, and the FIR commit vector is 512
+        words. (The reload FIFO of the supported build is 1024 deep; the
+        chunked path stays because it is the one proven on hardware.) Each
+        slice goes out as its own frame (its own TLR write, so
         its own TLAST), which requires the consumer to treat back-to-back
         frames on the TDEST as one vector. Vacancy is polled between frames
         instead of using the transmit-complete interrupt so this does not

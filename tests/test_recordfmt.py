@@ -1,6 +1,7 @@
-"""Record-version-keyed constants and geometry (numpy only, no pynq).
+"""Record constants and filter geometry (numpy only, no pynq).
 
-Values come from the stage-2 driver handoff, 2026-08-10.
+One live geometry: record v3, two lanes, 1024 sets, TH2 30 taps and D2 15.
+What is still version keyed is decoding, so v2 data on disk stays readable.
 """
 from types import SimpleNamespace
 
@@ -13,10 +14,8 @@ from mkidgen3.recordfmt import (RECORD_VERSION_OFFSET, DEFAULT_RECORD_VERSION,
                                 check_version, check_live_version,
                                 cycle_ns, holdoff_cycle_us,
                                 trigger_lane, record_info,
-                                CYCLE_NS_BY_VERSION,
-                                HOLDOFF_CYCLE_US_BY_VERSION,
-                                TRIGGER_LANES_BY_VERSION,
-                                FRAME_BEATS_BY_VERSION)
+                                CYCLE_NS_BY_VERSION, HOLDOFF_CYCLE_US,
+                                TRIGGER_LANES, FRAME_BEATS)
 
 
 def test_offset_and_default():
@@ -52,48 +51,53 @@ def test_check_live_version_accepts_only_v3():
             check_live_version(other)
 
 
-def test_time_constants_are_version_keyed():
-    # v2 visits at 1 MHz, v3 at 500 kHz. The old module-level
-    # HOLDOFF_CYCLE_US = 2 was right only for v3.
+def test_decoding_time_base_is_version_keyed():
+    # v2 records count 1 us visits, v3 records 2 us visits. Stored v2 data
+    # must keep decoding with its own time base.
     assert CYCLE_NS_BY_VERSION == {2: 1000, 3: 2000}
-    assert HOLDOFF_CYCLE_US_BY_VERSION == {2: 1, 3: 2}
     assert cycle_ns(2) == 1000 and cycle_ns(3) == 2000
-    assert holdoff_cycle_us(2) == 1 and holdoff_cycle_us(3) == 2
+
+
+def test_live_holdoff_is_in_2us_visits():
+    assert HOLDOFF_CYCLE_US == 2
+    assert holdoff_cycle_us() == 2 and holdoff_cycle_us(3) == 2
+    with pytest.raises(ValueError, match='record version'):
+        holdoff_cycle_us(2)
 
 
 def test_lane_and_frame_geometry():
-    assert TRIGGER_LANES_BY_VERSION == {2: 4, 3: 2}
-    assert FRAME_BEATS_BY_VERSION == {2: 512, 3: 1024}
+    assert TRIGGER_LANES == 2 and FRAME_BEATS == 1024
     assert [trigger_lane(b, 3) for b in range(6)] == [0, 1, 0, 1, 0, 1]
-    assert [trigger_lane(b, 2) for b in range(6)] == [0, 1, 2, 3, 0, 1]
-    assert trigger_lane(2047, 3) == 1
-    assert trigger_lane(2047, 2) == 3
+    assert [trigger_lane(b) for b in range(6)] == [0, 1, 0, 1, 0, 1]
+    assert trigger_lane(2047) == 1
+    with pytest.raises(ValueError, match='record version'):
+        trigger_lane(5, 2)                   # the four-lane rule is gone
 
 
-def test_record_info_is_derived_from_the_canonical_tables():
+def test_record_info_is_derived_from_the_canonical_constants():
     # The whole point: nobody restates {lanes, beat_bits}, so a declared
     # version can never disagree with trigger_lane() or the frame geometry.
     assert record_info(3) == dict(version=3, lanes=2, beat_bits=10)
+    assert record_info() == record_info(3)
     assert record_info(3) == STAGE2_RECORD_VERSION  # matches the CSR word
     with pytest.raises(ValueError, match='record version'):
         record_info(2)                       # decodable, not drivable
     for v in SUPPORTED_RECORD_VERSIONS:
         info = record_info(v)
         assert info['version'] == v
-        assert info['lanes'] == TRIGGER_LANES_BY_VERSION[v]
-        assert info['lanes'] == trigger_lane(TRIGGER_LANES_BY_VERSION[v] - 1,
-                                             v) + 1
-        assert 1 << info['beat_bits'] == FRAME_BEATS_BY_VERSION[v]
+        assert info['lanes'] == TRIGGER_LANES
+        assert info['lanes'] == trigger_lane(TRIGGER_LANES - 1, v) + 1
+        assert 1 << info['beat_bits'] == FRAME_BEATS
     with pytest.raises(ValueError, match='record version'):
         record_info(1)
 
 
 import numpy as np
 
-from mkidgen3.recordfmt import (FIR_TAPS, N_RES, FIR_LANES_BY_VERSION,
-                                FIR_SETS_BY_VERSION, FIR_CONFIG_TDEST,
-                                FIR_QUADRATURES_BY_VERSION,
-                                UNITY_TAP_BY_VERSION, fir_lane, fir_set,
+from mkidgen3.recordfmt import (FIR_TAPS, N_RES, FIR_LANES,
+                                FIR_SETS, FIR_CONFIG_TDEST,
+                                FIR_QUADRATURES,
+                                UNITY_TAP, fir_lane, fir_set,
                                 fir_tdest, pack16_to_32, fir_config_packet,
                                 fir_reload_last_bytes, fir_reload_packet,
                                 fir_taps_by_quadrature,
@@ -150,37 +154,37 @@ def test_pack16_to_32_keeps_the_high_half():
     assert pack16_to_32(np.zeros(0, dtype=np.uint16)).size == 0
 
 
-def test_fir_geometry_v3():
-    assert FIR_LANES_BY_VERSION[3] == 2 and FIR_SETS_BY_VERSION[3] == 1024
-    assert FIR_QUADRATURES_BY_VERSION[3] == ('th2', 'd2')
+def test_fir_geometry():
+    assert FIR_LANES == 2 and FIR_SETS == 1024
+    assert FIR_QUADRATURES == ('th2', 'd2')
     assert [fir_lane(r, 3) for r in range(5)] == [0, 1, 0, 1, 0]
     assert [fir_set(r, 3) for r in range(5)] == [0, 0, 1, 1, 2]
-    assert fir_set(2047, 3) == 1023
+    assert fir_lane(2047) == 1 and fir_set(2047) == 1023
     assert fir_tdest(0, 3, 'th2') == 0 and fir_tdest(1, 3, 'th2') == 1
     assert fir_tdest(0, 3, 'd2') == 2 and fir_tdest(1, 3, 'd2') == 3
     assert fir_tdest(2046, 3, 'd2') == 2 and fir_tdest(2047, 3, 'd2') == 3
+    assert fir_tdest(7, quadrature='d2') == 3
     assert FIR_CONFIG_TDEST == 4
+    with pytest.raises(ValueError, match='quadrature'):
+        fir_tdest(0, 3, 'd3')
 
 
-def test_fir_geometry_v2_is_the_historical_mapping():
-    assert FIR_LANES_BY_VERSION[2] == 4 and FIR_SETS_BY_VERSION[2] == 512
-    assert FIR_QUADRATURES_BY_VERSION[2] == ('th2',)
-    assert [fir_lane(r, 2) for r in range(5)] == [0, 1, 2, 3, 0]
-    assert [fir_set(r, 2) for r in range(5)] == [0, 0, 0, 0, 1]
-    assert [fir_tdest(r, 2, 'th2') for r in range(4)] == [0, 1, 2, 3]
-    with pytest.raises(ValueError, match='no D2'):
-        fir_tdest(0, 2, 'd2')
+def test_the_four_lane_geometry_is_refused_everywhere():
+    for call in (lambda: fir_lane(5, 2), lambda: fir_set(5, 2),
+                 lambda: fir_tdest(5, 2), lambda: fir_config_packet(2),
+                 lambda: fir_reload_packet(5, np.zeros(30, np.int16), 2),
+                 lambda: fir_taps_by_quadrature((30, 30, 30, 30), 2),
+                 lambda: unity_coefficient_sets(4, 2)):
+        with pytest.raises(ValueError, match='record version'):
+            call()
 
 
-def test_config_packets():
-    p3 = fir_config_packet(3)
-    assert p3.dtype == np.uint32 and p3.size == 512
+def test_config_packet():
+    packet = fir_config_packet(3)
+    assert packet.dtype == np.uint32 and packet.size == 512
     np.testing.assert_array_equal(
-        p3, pack16_to_32(np.arange(1024, dtype=np.uint16)))
-    p2 = fir_config_packet(2)
-    assert p2.size == 256
-    np.testing.assert_array_equal(
-        p2, pack16_to_32(np.arange(512, dtype=np.uint16)))
+        packet, pack16_to_32(np.arange(1024, dtype=np.uint16)))
+    np.testing.assert_array_equal(fir_config_packet(), packet)
 
 
 def test_reload_packet_is_the_set_number_then_reversed_taps():
@@ -191,9 +195,7 @@ def test_reload_packet_is_the_set_number_then_reversed_taps():
     words[:31] = np.frombuffer(pkt.tobytes(), dtype=np.uint16)[:31]
     assert words[0] == 2                     # set = 5 // 2
     np.testing.assert_array_equal(words[1:31], taps[::-1].astype(np.uint16))
-    # v2 puts the same channel in set 1 (5 // 4)
-    v2 = np.frombuffer(fir_reload_packet(5, taps, 2).tobytes(), dtype=np.uint16)
-    assert v2[0] == 1
+    np.testing.assert_array_equal(fir_reload_packet(5, taps), pkt)
 
 
 def test_reload_packet_words_are_twos_complement_in_16_bits():
@@ -234,7 +236,7 @@ def test_fir_taps_resolve_per_destination_and_plane():
     assert fir_taps_by_quadrature(mixed, 3) == {'th2': 30, 'd2': 15}
     uniform = fir_taps_from_description(fir_description(30, 30, 30, 30))
     assert fir_taps_by_quadrature(uniform, 3) == {'th2': 30, 'd2': 30}
-    assert fir_taps_by_quadrature(uniform, 2) == {'th2': 30}
+    assert fir_taps_by_quadrature(mixed) == {'th2': 30, 'd2': 15}
 
 
 def test_fir_taps_resolve_from_real_pynq_hierarchy_shape(tmp_path):
@@ -271,7 +273,7 @@ def test_fir_tap_metadata_refuses_partial_or_nonrectangular_planes():
 def test_unity_coefficient_sets():
     # +2047: the largest signed 12-bit Q11 word, the same unity the control
     # application's own bank quantizes to.
-    assert UNITY_TAP_BY_VERSION[3] == 2047
+    assert UNITY_TAP == 2047
     c3 = unity_coefficient_sets(7, 3)
     assert c3.shape == (N_RES, FIR_TAPS) and c3.dtype == np.int16
     assert (c3[:7, 0] == 2047).all() and (c3[7:, 0] == 0).all()

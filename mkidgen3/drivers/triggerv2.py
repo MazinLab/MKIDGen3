@@ -8,7 +8,9 @@ for the older HLS trigger IPs and their 64-bit ``(time, id, phase)`` record is
 gone from this branch; ``mkidgen3.mkidpynq.unpack_photons`` still decodes
 that record from data on disk.
 
-Photon event record v2 (one little-endian 128-bit word per photon)::
+Photon event record v2 (one little-endian 128-bit word per photon). The
+four-lane, 1 us build that emitted it is no longer driven; the layout is
+documented and ``unpack_photons_v2`` kept because v2 captures are on disk::
 
     phase   [15:0]    int16  peak phase
     baseline[31:16]   int16  channel baseline at trigger time (same units as
@@ -20,7 +22,8 @@ Photon event record v2 (one little-endian 128-bit word per photon)::
     y       [112:101] uint12 beammap y (reserved, reads 0)
     pad     [127:113] zero
 
-Photon event record v3 (stage-1/2 gateware; 128-bit word, little-endian)::
+Photon event record v3, what the supported firmware emits (128-bit word,
+little-endian)::
 
     phase   [15:0]    int16  parabola-corrected peak of the COMBINED
                              (TH2 + D2) matched-filtered stream
@@ -52,23 +55,23 @@ follows from one affine map per capture::
                    + photon.dt * 7.8125
 
 The register map is generated from the amaranth CSR decoder
-(rtl/mkidaranth in gen3-vivado-top, branch benexperiment). Word offsets on
+(rtl/mkidaranth/integration.v.json in the gateware tree). Word offsets on
 ``s_axi_ctrl``: Trigger bank at 0, TriggerDMA at 4096, PostageDMA at 4352.
 
-Operational notes (first light, 2026-07-22):
+Operational notes:
 
-* The DMAControl flush bit is a NO-OP in the current gateware: a partial
-  chunk cannot be force-completed and a queued DMA address cannot be
-  retired from software. ``capture_photons``/``capture_postage`` handle
-  timeouts losslessly instead, by sentinel-prefilling buffers, recovering
-  whatever landed, and parking still-queued buffers on the driver to be
-  resumed by the next capture call (see ``CaptureTimeout``). True
-  time-rotated (bounded-latency) chunking needs gateware flush support.
+* ``capture_photons``/``capture_postage`` do not use the DMAControl flush
+  bit. They were written when it was not connected and handle a timeout
+  losslessly without it: buffers are sentinel-prefilled, whatever landed is
+  recovered, and buffers whose addresses are still queued are parked on the
+  driver and resumed by the next capture call (see ``CaptureTimeout``). The
+  supported gateware does implement flush (``_HuskyDMA.flush``), but the
+  parking behaviour is deliberately unchanged: gen3d runs the production
+  photon drain itself and relies on ``parked_chunks`` and ``_inflight``.
 * ``capture_postage`` drives the per-lane postage engines; stamps are raw
   unlabeled IQ snippets (the RTL's stamp metadata never reaches memory).
-* Trigger holdoff counts visit cycles, and a visit is 1 us on a v2 build and
-  2 us on a v3 (stage-1/2) build. ``us_to_holdoff(us, version)`` converts and
-  takes the version explicitly -- there is no safe default.
+* Trigger holdoff counts visit cycles of 2 us. ``us_to_holdoff(us)``
+  converts.
 """
 import logging
 import math
@@ -85,18 +88,17 @@ except Exception:  # pragma: no cover - allows import (and unpacker tests) off-b
     allocate = None
     _PYNQ = False
 
-from mkidgen3.recordfmt import (DEFAULT_RECORD_VERSION, RECORD_VERSION_OFFSET,
-                                STAGE2_RECORD_VERSION, check_version,
-                                cycle_ns, decode_record_version,
-                                holdoff_cycle_us, record_info, trigger_lane)
+from mkidgen3.recordfmt import (LIVE_RECORD_VERSION, RECORD_VERSION_OFFSET,
+                                STAGE2_RECORD_VERSION, TRIGGER_LANES,
+                                check_version, cycle_ns,
+                                decode_record_version, holdoff_cycle_us,
+                                record_info, trigger_lane)
 
 _logger = logging.getLogger(__name__)
 
-# Time constants are keyed on the record version, not fixed: a v2 build
-# visits every channel every 1 us, a v3 (stage-1/2) build every 2 us. The
-# constants that used to live here (CYCLE_NS = 2000, HOLDOFF_CYCLE_US = 2)
-# were right for v3 and wrong for v2 by a factor of two; see
-# mkidgen3.recordfmt.
+# The live build visits every channel every 2 us. The decoders below still
+# take a record version because v2 data (1 us visits) is on disk; the time
+# base per version lives in mkidgen3.recordfmt.
 
 # Capture buffers are prefilled with this before being queued. Real records
 # have zero pad bits -- [127:113] on v2, [127:122] on v3 -- so an all-ones hi
@@ -227,12 +229,15 @@ _PACKERS = {2: pack_photons_v2, 3: pack_photons_v3}
 
 
 def photon_dtype(version):
-    """Unpacked record dtype for a record version."""
+    """Unpacked record dtype for a record version (2 or 3)."""
     return _PHOTON_DTYPES[check_version(version)]
 
 
 def unpack_photons(packed, version, out=None, n=0):
-    """Unpack photon records in whichever format this overlay emits."""
+    """Unpack photon records of the given version (2 or 3).
+
+    The live firmware emits v3; v2 is accepted so stored captures decode.
+    """
     return _UNPACKERS[check_version(version)](packed, out=out, n=n)
 
 
@@ -311,12 +316,12 @@ def unpack_postage(raw, n_stamps=None):
     return (real + 1j * imag).astype(np.complex64).reshape(n, POSTAGE_SAMPLES)
 
 
-def us_to_holdoff(us, version):
+def us_to_holdoff(us, version=LIVE_RECORD_VERSION):
     """Convert a trigger holdoff in microseconds to visit cycles.
 
-    One cycle is 1 us on a v2 build and 2 us on a v3 build, so the version
-    is required. Rounds up (the holdoff is never shorter than requested) and
-    clips to the 8-bit field.
+    One cycle is one 2 us visit. Rounds up (the holdoff is never shorter
+    than requested) and clips to the 8-bit field. ``version`` is accepted
+    for older callers and must be 3.
     """
     return int(min(255, max(0, math.ceil(us / holdoff_cycle_us(version)))))
 
@@ -327,10 +332,9 @@ class CaptureTimeout(TimeoutError):
     Whatever DID land is attached (``photons``/``headers`` for photon
     captures, ``stamps`` for postage). Nothing is lost: buffers whose DMA
     addresses remain queued in the gateware are parked on the driver and
-    resume as the start of the next capture call. (The DMAControl flush bit
-    is a NO-OP in the current gateware - the field exists but drives no
-    logic - so software can neither force a partial chunk to complete nor
-    retire a queued address; parking is the only safe recovery.)
+    resume as the start of the next capture call. (These capture methods
+    do not use the DMAControl flush bit, so they neither force a partial
+    chunk to complete nor retire a queued address.)
     """
 
     def __init__(self, msg, photons=None, headers=None, stamps=None):
@@ -510,9 +514,8 @@ class _HuskyDMA:
         read as soon as the bit reads 0. With data buffered and no address
         queued the bit stays set until one is pushed.
 
-        On older gateware the bit is not connected and this is a NO-OP. The
-        capture methods in this class still assume that and park buffers
-        instead of flushing.
+        Nothing in this class calls it: the capture methods park buffers
+        instead of flushing, and gen3d's photon drain depends on that.
         """
         self._p.write((self._b + _Reg.DMA_CONTROL) * 4,
                       (self.buffer_size & 0xffffff) | (1 << 24))
@@ -541,9 +544,10 @@ class TriggerSubsystemV2(DefaultIP):
         self.trigger_dma = _HuskyDMA(self, _Reg.TRIG_DMA)
         self.postage_dma = _HuskyDMA(self, _Reg.POSTAGE_DMA)
         # Buffers whose DMA addresses are still queued in the gateware after
-        # a timed-out capture (flush is a gateware no-op, so they cannot be
-        # retired). Oldest first; entries are (pynq_buffer, n_already_taken).
-        # The next capture resumes them as its first chunks/stamps.
+        # a timed-out capture (the capture methods do not flush, so they are
+        # not retired). Oldest first; entries are (pynq_buffer,
+        # n_already_taken). The next capture resumes them as its first
+        # chunks/stamps. gen3d reads and writes this list.
         self._inflight = []
         self._postage_inflight = None
         # Shadow of the last programmed per-channel trigger config, so
@@ -566,9 +570,7 @@ class TriggerSubsystemV2(DefaultIP):
     @property
     def record_version(self):
         """Photon record version in force: always 3 on this branch."""
-        if self._record_version_info is None:
-            return DEFAULT_RECORD_VERSION
-        return self._record_version_info['version']
+        return LIVE_RECORD_VERSION
 
     @property
     def record_version_info(self):
@@ -639,8 +641,8 @@ class TriggerSubsystemV2(DefaultIP):
     # ---------- trigger configuration ----------
     def configure_channel(self, bin, threshold, holdoff, postage=False, enabled=True):
         """Program one channel. threshold is a raw signed 16-bit phase,
-        holdoff in visit cycles (0-255). A visit is 1 us on a v2 build and
-        2 us on a v3 build; use us_to_holdoff(us, version) to convert."""
+        holdoff in visit cycles (0-255). A visit is 2 us; use
+        us_to_holdoff(us) to convert."""
         b = int(bin) & 0x7ff
         self._thr_shadow[b] = int(threshold)
         self._hold_shadow[b] = int(holdoff)
@@ -768,14 +770,12 @@ class TriggerSubsystemV2(DefaultIP):
     def configure_baseline(self, enable=True, shift=10, holdoff_us=0):
         """Enable the per-channel baseline tracker.
 
-        shift: IIR pole, alpha = 2**-shift at the version-dependent visit
-        rate (1 MHz on v2, 500 kHz on v3; shift=10 is about 155 Hz or 78 Hz,
-        respectively). holdoff_us: extra post-pulse gating beyond the trigger
-        holdoff, for qp recombination tails. The wire API remains microseconds;
-        the CSR stores visit counts.
+        shift: IIR pole, alpha = 2**-shift at the 500 kHz visit rate
+        (shift=10 is about 78 Hz). holdoff_us: extra post-pulse gating beyond
+        the trigger holdoff, for qp recombination tails. The API is in
+        microseconds; the CSR stores 2 us visit counts, rounded up.
         """
-        holdoff_visits = math.ceil(float(holdoff_us)
-                                   / holdoff_cycle_us(self.record_version))
+        holdoff_visits = math.ceil(float(holdoff_us) / holdoff_cycle_us())
         self.write(_Reg.BASELINE_HOLDOFF * 4,
                    min(0xffff, max(0, holdoff_visits)))
         self.write(_Reg.BASELINE_CONTROL * 4,
@@ -853,14 +853,14 @@ class TriggerSubsystemV2(DefaultIP):
                         with_headers=False, partial='raise'):
         """Synchronous double-buffered capture of n_chunks chunks.
 
-        Returns a photon array of self.photon_dtype (v2 or v3), and the list
+        Returns a photon array of self.photon_dtype (v3), and the list
         of chunk-header dicts if with_headers. The trigger valve must be OPEN
         and channels configured. events_per_chunk must be a multiple of 128 (one DMA
         burst); a chunk only completes when the gateware has written that
         many events into it.
 
         Low count rate / timeout behavior: a chunk that never fills cannot
-        be force-completed (the gateware flush bit is a no-op), but nothing
+        be force-completed here (this method does not flush), but nothing
         is lost. Buffers are sentinel-prefilled, so on timeout the events
         that already landed in the current chunk are recovered, and buffers
         whose DMA addresses are still queued in the gateware are parked on
@@ -966,9 +966,10 @@ class TriggerSubsystemV2(DefaultIP):
 
     # ---------- postage capture ----------
     def _postage_control_write(self, lane_counts):
-        """Write PostageControl.count (3 bits per lane, 4 lanes). Both CSR
-        words must be written: amaranth-soc commits a multi-word register on
-        the write of its last word."""
+        """Write PostageControl.count (3 bits per lane; the register keeps
+        four slots, of which lanes 0 and 1 are wired). Both CSR words must be
+        written: amaranth-soc commits a multi-word register on the write of
+        its last word."""
         w = 0
         for lane, n in lane_counts.items():
             w |= (int(n) & 0x7) << (3 * int(lane))
@@ -997,7 +998,7 @@ class TriggerSubsystemV2(DefaultIP):
         array of shape (n_captured, 128).
 
         bins: a channel number or a sequence of them, at most 4 per lane
-        (lane = bin % 4 on a v2 overlay, bin % 2 on a v3 one). GATEWARE
+        (lane = bin % 2). GATEWARE
         LIMITATION: stamps carry no channel or
         cycle metadata in memory (the RTL generates it but never routes it
         to the DMA), so with more than one bin enabled stamps cannot be
@@ -1013,8 +1014,8 @@ class TriggerSubsystemV2(DefaultIP):
         Timeout: mirrors capture_photons - stamps already landed are
         recovered; with partial='raise' (default) they ride on a
         CaptureTimeout as .stamps, with partial='return' they are returned.
-        A partially filled buffer stays queued in the gateware (flush is a
-        no-op) and resumes on the next capture_postage call.
+        A partially filled buffer stays queued in the gateware (this method
+        does not flush) and resumes on the next capture_postage call.
         """
         if not _PYNQ:
             raise RuntimeError('pynq not available')
@@ -1027,11 +1028,10 @@ class TriggerSubsystemV2(DefaultIP):
         for b in bins:
             if not 0 <= b < self.N_CHANNELS:
                 raise ValueError(f'bin {b} out of range')
-            lanes.setdefault(trigger_lane(b, self.record_version), []).append(b)
+            lanes.setdefault(trigger_lane(b), []).append(b)
         if any(len(v) > POSTAGE_MAX_PER_LANE for v in lanes.values()):
             raise ValueError(f'at most {POSTAGE_MAX_PER_LANE} postage bins '
-                             f'per lane (lane = bin % '
-                             f'{4 if self.record_version == 2 else 2})')
+                             f'per lane (lane = bin % {TRIGGER_LANES})')
         if len(bins) > 1:
             _logger.warning('multiple postage bins enabled: stamps carry no '
                             'channel metadata and cannot be attributed')
@@ -1121,8 +1121,8 @@ class TriggerSubsystemV2(DefaultIP):
         buf.invalidate()
         stamps = unpack_postage(np.array(buf))[done:done + landed]
         if done + landed < capacity:
-            # Buffer not full: its DMA address is still queued and cannot be
-            # retired; park it (keeping it allocated) for the next capture.
+            # Buffer not full: its DMA address is still queued and is not
+            # retired here; park it (keeping it allocated) for the next capture.
             self._postage_inflight = (buf, done + landed)
         else:
             buf.freebuffer()

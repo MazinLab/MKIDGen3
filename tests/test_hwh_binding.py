@@ -254,9 +254,14 @@ def test_matched_filter_geometry(board, design):
         bitfile_name=str(HWH.with_suffix('.bit')))
     taps = recordfmt.fir_taps_from_description(description)
     assert taps == (30, 30, 15, 15)
-    assert recordfmt.fir_taps_by_quadrature(taps, 3) == {'th2': 30, 'd2': 15}
+    assert recordfmt.fir_taps_by_quadrature(taps) == {'th2': 30, 'd2': 15}
+    lanes = {design.cells[f'photon_pipe/phasematch/matched_filter_512x{t}']
+             ['parameters']['Coefficient_Width'] for t in range(4)}
+    assert lanes == {str(recordfmt.FIR_COEFF_BITS)}
+    fifo = design.cells['photon_pipe/phasematch/reload/axi_fifo_mm_s_0']
+    assert fifo['parameters']['C_TX_FIFO_DEPTH'] == '1024'
     for tdest in range(4):
         parameters = design.cells[
             f'photon_pipe/phasematch/matched_filter_512x{tdest}']['parameters']
-        assert parameters['Coefficient_Sets'] == '1024'
+        assert parameters['Coefficient_Sets'] == str(recordfmt.FIR_SETS)
         assert parameters['Coefficient_Fractional_Bits'] == '0'

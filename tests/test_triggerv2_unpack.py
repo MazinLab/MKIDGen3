@@ -154,16 +154,14 @@ def test_unpack_postage():
     assert unpack_postage(words[:-1]).shape == (n - 1, POSTAGE_SAMPLES)
 
 
-def test_us_to_holdoff_is_version_keyed():
-    # v3: the holdoff field counts 2 us visits. v2: 1 us visits -- the old
-    # module constant claimed 2 us for both and was wrong for v2.
+def test_us_to_holdoff_counts_2us_visits():
     assert us_to_holdoff(20, 3) == 10
-    assert us_to_holdoff(20, 2) == 20
-    assert us_to_holdoff(0, 3) == 0
-    assert us_to_holdoff(5, 3) == 3        # rounds up: never shorter than asked
-    assert us_to_holdoff(5, 2) == 5
-    assert us_to_holdoff(10_000, 3) == 255  # clipped to the 8-bit field
-    assert us_to_holdoff(10_000, 2) == 255
+    assert us_to_holdoff(20) == 10
+    assert us_to_holdoff(0) == 0
+    assert us_to_holdoff(5) == 3           # rounds up: never shorter than asked
+    assert us_to_holdoff(10_000) == 255    # clipped to the 8-bit field
+    with pytest.raises(ValueError, match='record version'):
+        us_to_holdoff(20, 2)               # the 1 us build is not driven
 
 
 class _FakeTrigger(TriggerSubsystemV2):

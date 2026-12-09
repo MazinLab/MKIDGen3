@@ -1,24 +1,29 @@
-"""Record-version-keyed constants, lane arithmetic and filter geometry.
+"""Record formats and filter geometry of the firmware this branch drives.
 
-Two photon-record contracts are live in this driver:
+The branch supports one build generation live: BxBChan stage-2 W12 D2-15.
 
-* **v2** -- the production 4-lane build. Visits every channel every 1 us,
-  ``lane = r % 4``, 512 beats per frame, holdoff CSR counts 1 us visits.
-* **v3** -- the stage-1/stage-2 build. Visits every 2 us (500 kHz),
-  ``lane = r % 2`` downstream of the phase halfband, 1024 beats per frame,
-  holdoff CSR counts 2 us visits, records carry ``dt`` and ``pileup``.
+* Photon record **version 3**: every channel is visited every 2 us (500
+  kHz), the trigger and the matched filters run on two lanes downstream of
+  the phase halfband (``lane = r % 2``), a frame is 1024 beats, the holdoff
+  CSR counts 2 us visits, and records carry ``dt`` and ``pileup``.
+* Two phase planes, TH2 and D2, each with its own pair of matched filter
+  banks: 1024 coefficient sets per lane, 30 taps for TH2 and 15 for D2,
+  signed 12-bit Q11 coefficients.
 
-One wheel serves both bitstreams, so every fork is keyed on the record
-version and written down exactly once -- here. This module is numpy-only and
-imports without pynq, so all of it is unit-testable off-board.
+Functions that program the board keep the ``version`` argument they have
+always had and accept only 3 (see check_live_version). What stays version
+keyed is decoding: v2 records (1 us visits, no ``dt``) are still on disk, so
+the time base and the unpackers in mkidgen3.drivers.triggerv2 accept 2 and 3
+(see check_version).
+
+This module is numpy-only and imports without pynq, so all of it is
+unit-testable off-board.
 
 NOTE the transform peripheral (mkidgen3.drivers.iqtransform) keeps its OWN
-4-lane convention on the v3 build: it sits upstream of the halfband on the
-4-lane 1 MHz stream, so its constant table is indexed with ``lane = r % 4``
-and ``row = r // 4``, which the fabric derives from the flat index itself.
+4-lane convention: it sits upstream of the halfband on the 4-lane 1 MHz
+stream, so its constant table is indexed with ``lane = r % 4`` and
+``row = r // 4``, which the fabric derives from the flat index itself.
 Nothing in this module applies to it.
-
-Source: the stage-2 driver handoff, 2026-08-10, ss3.2-3.3 and s4.
 """
 from pathlib import Path
 from xml.etree import ElementTree
@@ -67,11 +72,8 @@ def check_live_version(version):
     return v
 
 
-# --- time and lane constants ----------------------------------------------
+# --- time base of a stored record (decoding: v2 and v3) --------------------
 CYCLE_NS_BY_VERSION = {2: 1000, 3: 2000}
-HOLDOFF_CYCLE_US_BY_VERSION = {2: 1, 3: 2}
-TRIGGER_LANES_BY_VERSION = {2: 4, 3: 2}
-FRAME_BEATS_BY_VERSION = {2: 512, 3: 1024}
 
 
 def cycle_ns(version):
@@ -79,53 +81,58 @@ def cycle_ns(version):
     return CYCLE_NS_BY_VERSION[check_version(version)]
 
 
-def holdoff_cycle_us(version):
+# --- trigger geometry of the live build ------------------------------------
+HOLDOFF_CYCLE_US = 2        # one count of a holdoff field = one 2 us visit
+TRIGGER_LANES = 2
+FRAME_BEATS = 1024
+
+
+def holdoff_cycle_us(version=LIVE_RECORD_VERSION):
     """Microseconds per count of the 8-bit trigger holdoff field."""
-    return HOLDOFF_CYCLE_US_BY_VERSION[check_version(version)]
+    check_live_version(version)
+    return HOLDOFF_CYCLE_US
 
 
-def trigger_lane(bin, version):
+def trigger_lane(bin, version=LIVE_RECORD_VERSION):
     """Lane a channel's records and postage engine live on."""
-    return int(bin) % TRIGGER_LANES_BY_VERSION[check_version(version)]
+    check_live_version(version)
+    return int(bin) % TRIGGER_LANES
 
 
-def record_info(version):
-    """The canonical {version, lanes, beat_bits} for a supported version.
+def record_info(version=LIVE_RECORD_VERSION):
+    """The canonical {version, lanes, beat_bits} of the live build.
 
-    Derived from the tables above rather than restated, so a driver that
-    declares a version instead of reading the CSR cannot end up holding a
+    Derived from the constants above rather than restated, so a driver that
+    declares the version instead of reading the CSR cannot end up holding a
     ``lanes`` that disagrees with :func:`trigger_lane`. A frame is
-    ``2**beat_bits`` beats, which is what ties beat_bits to
-    FRAME_BEATS_BY_VERSION.
+    ``2**beat_bits`` beats, which is what ties beat_bits to FRAME_BEATS.
 
     Compare with :func:`decode_record_version`, which reports what the
     gateware says it is; the two agreeing is the check that this driver
     matches the bitstream.
     """
     v = check_live_version(version)
-    return dict(version=v, lanes=TRIGGER_LANES_BY_VERSION[v],
-                beat_bits=FRAME_BEATS_BY_VERSION[v].bit_length() - 1)
+    return dict(version=v, lanes=TRIGGER_LANES,
+                beat_bits=FRAME_BEATS.bit_length() - 1)
 
 
 # --- matched filter bank geometry -----------------------------------------
 # Four matched-filter banks, 1024 coefficient sets each, two reload slots each,
-# routed by TDEST through the reload switch at 0x800E_0000:
+# routed by TDEST through the reload switch behind the FIFO at 0x800E_0000:
 #
 #   TDEST 0 = TH2 lane 0    TDEST 2 = D2 lane 0
 #   TDEST 1 = TH2 lane 1    TDEST 3 = D2 lane 1    TDEST 4 = config broadcast
 #
-# On a v3 (stage-1/2) build lane = r % 2, set = r // 2, and both quadratures
-# of a channel must be reloaded together and committed by the same config
-# packet or the two planes briefly carry templates from different loads.
-# A v2 build has one quadrature on four lanes: lane = r % 4, set = r // 4.
-# The historical builds use 30 taps in every bank. New stage-2 builds may use
-# a different width for the D2 pair, so C_NUM_TAPS from each FIR core in the
-# hierarchy description is the authority for a loaded overlay.
+# lane = r % 2, set = r // 2, and both planes of a channel must be reloaded
+# together and committed by the same config packet or they briefly carry
+# templates from different loads. The TH2 filters have 30 taps and the D2
+# filters 15 on the supported build; C_NUM_TAPS of each FIR core in the HWH is
+# the authority for a loaded overlay, and FIR_TAPS is only the TH2 default.
 FIR_TAPS = 30
 N_RES = 2048
-FIR_LANES_BY_VERSION = {2: 4, 3: 2}
-FIR_SETS_BY_VERSION = {2: 512, 3: 1024}
-FIR_QUADRATURES_BY_VERSION = {2: ('th2',), 3: ('th2', 'd2')}
+FIR_LANES = 2
+FIR_SETS = 1024
+FIR_QUADRATURES = ('th2', 'd2')
 FIR_CONFIG_TDEST = 4
 
 # Coefficient words on the W12 build are signed 12 bits (FIR Compiler
@@ -145,7 +152,6 @@ FIR_COEFF_MAX = (1 << (FIR_COEFF_BITS - 1)) - 1     # +2047
 # 2047/2048. This is the value the control application's own unity bank
 # quantizes to, and "unity" has to mean the same bank everywhere.
 UNITY_TAP = FIR_COEFF_MAX
-UNITY_TAP_BY_VERSION = {2: 32767, 3: UNITY_TAP}
 
 
 def check_fir_coefficients(coefficients, label='coefficients'):
@@ -190,24 +196,25 @@ def quantize_fir_coefficients(values):
     return np.clip(q, FIR_COEFF_MIN, FIR_COEFF_MAX).astype(np.int16)
 
 
-def fir_lane(res_id, version):
+def fir_lane(res_id, version=LIVE_RECORD_VERSION):
     """Filter lane a resonator channel's taps live on."""
-    return int(res_id) % FIR_LANES_BY_VERSION[check_version(version)]
+    check_live_version(version)
+    return int(res_id) % FIR_LANES
 
 
-def fir_set(res_id, version):
+def fir_set(res_id, version=LIVE_RECORD_VERSION):
     """Coefficient set index within that lane's bank."""
-    return int(res_id) // FIR_LANES_BY_VERSION[check_version(version)]
+    check_live_version(version)
+    return int(res_id) // FIR_LANES
 
 
-def fir_tdest(res_id, version, quadrature='th2'):
-    """Reload TDEST for one channel's bank in one quadrature."""
-    v = check_version(version)
-    if quadrature not in FIR_QUADRATURES_BY_VERSION[v]:
-        raise ValueError(f'record version {v} has no D2 quadrature: this '
-                         f'bitstream carries {FIR_QUADRATURES_BY_VERSION[v]}')
-    lane = fir_lane(res_id, v)
-    return lane if quadrature == 'th2' else FIR_LANES_BY_VERSION[v] + lane
+def fir_tdest(res_id, version=LIVE_RECORD_VERSION, quadrature='th2'):
+    """Reload TDEST for one channel's bank in one plane ('th2' or 'd2')."""
+    check_live_version(version)
+    if quadrature not in FIR_QUADRATURES:
+        raise ValueError(f'unknown quadrature {quadrature!r}; the filter '
+                         f'planes are {FIR_QUADRATURES}')
+    return FIR_QUADRATURES.index(quadrature) * FIR_LANES + fir_lane(res_id)
 
 
 def pack16_to_32(data):
@@ -229,10 +236,10 @@ def pack16_to_32(data):
     return out
 
 
-def fir_config_packet(version):
+def fir_config_packet(version=LIVE_RECORD_VERSION):
     """The channel-sequence packet that commits pending reloads (TDEST 4)."""
-    v = check_version(version)
-    return pack16_to_32(np.arange(FIR_SETS_BY_VERSION[v], dtype=np.uint16))
+    check_live_version(version)
+    return pack16_to_32(np.arange(FIR_SETS, dtype=np.uint16))
 
 
 def fir_taps_from_description(description):
@@ -247,9 +254,8 @@ def fir_taps_from_description(description):
     silently switch sources.
 
     The parameter is read from every ``matched_filter_512x0`` through
-    ``matched_filter_512x3`` core rather than inferred from the record
-    version: record-v3 covers both the historical 30/30 banks and mixed-width
-    builds.
+    ``matched_filter_512x3`` core rather than assumed: the supported build has
+    30-tap TH2 and 15-tap D2 filters, and the HWH is what says so.
 
     Missing or partial metadata is a refusal. Falling back to ``FIR_TAPS``
     here would make a 15-tap destination receive a 31-word reload packet,
@@ -346,18 +352,17 @@ def _fir_taps_from_hwh(description, prefix):
     return counts
 
 
-def fir_taps_by_quadrature(taps_by_tdest, version):
+def fir_taps_by_quadrature(taps_by_tdest, version=LIVE_RECORD_VERSION):
     """Collapse per-destination widths after proving each plane rectangular."""
-    v = check_version(version)
+    check_live_version(version)
     taps_by_tdest = tuple(int(taps) for taps in taps_by_tdest)
     if len(taps_by_tdest) != 4 or any(taps <= 0 for taps in taps_by_tdest):
         raise ValueError(
             f'need four positive FIR tap counts, got {taps_by_tdest}'
         )
     result = {}
-    n_lanes = FIR_LANES_BY_VERSION[v]
-    for plane, quadrature in enumerate(FIR_QUADRATURES_BY_VERSION[v]):
-        destinations = range(plane * n_lanes, (plane + 1) * n_lanes)
+    for plane, quadrature in enumerate(FIR_QUADRATURES):
+        destinations = range(plane * FIR_LANES, (plane + 1) * FIR_LANES)
         widths = {taps_by_tdest[tdest] for tdest in destinations}
         if len(widths) != 1:
             details = ', '.join(
@@ -380,8 +385,8 @@ def fir_reload_last_bytes(n_taps):
     return 2 if (n_taps + 1) % 2 else 4
 
 
-def fir_reload_packet(res_id, taps, version, expected_taps=FIR_TAPS,
-                      tdest=None):
+def fir_reload_packet(res_id, taps, version=LIVE_RECORD_VERSION,
+                      expected_taps=FIR_TAPS, tdest=None):
     """Build one reload packet: set number, then destination taps reversed.
 
     ``taps`` are coefficient words: signed integers in [FIR_COEFF_MIN,
@@ -393,7 +398,7 @@ def fir_reload_packet(res_id, taps, version, expected_taps=FIR_TAPS,
     :func:`fir_reload_last_bytes` for the FIFO transfer's final-word byte
     count.
     """
-    v = check_version(version)
+    check_live_version(version)
     t = np.asarray(taps)
     expected_taps = int(expected_taps)
     destination = '' if tdest is None else f' for TDEST {int(tdest)}'
@@ -406,23 +411,24 @@ def fir_reload_packet(res_id, taps, version, expected_taps=FIR_TAPS,
     t = check_fir_coefficients(
         t, f'FIR reload{destination} channel {int(res_id)} taps')
     words = np.zeros(expected_taps + 1, dtype=np.uint16)
-    words[0] = fir_set(res_id, v)
+    words[0] = fir_set(res_id)
     words[1:] = (t[::-1] & 0xffff).astype(np.uint16)
     return pack16_to_32(words)
 
 
-def unity_coefficient_sets(n, version, n_res=N_RES, n_taps=FIR_TAPS):
+def unity_coefficient_sets(n, version=LIVE_RECORD_VERSION, n_res=N_RES,
+                           n_taps=FIR_TAPS):
     """Rectangular int16 bank: unity on the first ``n`` channels, else zero.
 
     The unity tap is index 0, which is lag 0 (the newest sample) in both the
     30-tap TH2 and the 15-tap D2 filters, so the two planes stay aligned.
     """
-    v = check_version(version)
+    check_live_version(version)
     n_taps = int(n_taps)
     if n_taps <= 0:
         raise ValueError(f'FIR tap count must be positive, got {n_taps}')
     c = np.zeros((int(n_res), n_taps), dtype=np.int16)
-    c[:int(n), 0] = UNITY_TAP_BY_VERSION[v]
+    c[:int(n), 0] = UNITY_TAP
     return c
 
 
