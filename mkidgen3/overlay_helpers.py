@@ -85,17 +85,6 @@ def set_channels(freq):
     _gen3_overlay.photon_pipe.reschan.bin_to_res.bins = bins
 
 
-def iq_find_phase(n_points=1024):
-    """A helper function to capture data just after bin2res and after reschan. NEEDS WORK"""
-    x = _gen3_overlay.capture.capture_iq(n_points, 'all', tap_location='iq')
-    iq = np.array(x)
-    x.freebuffer()
-    iq = iq[..., 0] + iq[..., 1] * 1j
-
-    phase = np.angle(iq)
-    return -phase.mean(0) / (2 * np.pi), iq
-
-
 def capture_opfb(ol, n=256, raw=False):
     """Capture the OPFB output, exercise caution with large n as the result is copied from PL to PS DDR4"""
     out = np.zeros((n, 4096, 2) if raw else (n, 4096), dtype=np.int16 if raw else np.complex64)

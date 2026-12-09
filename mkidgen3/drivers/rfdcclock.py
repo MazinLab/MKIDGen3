@@ -18,12 +18,7 @@ def _parse_ticspro(file):
 
 
 def _patch_xrfclk_lmk():
-    # access with     xrfdc.set_ref_clks(lmk_freq='122.88_viaext10M')
     import xrfclk
-
-    _LMK04208_FILES = {
-        '122.88_viaext10M': 'config/ZCU111_LMK04208_10MHz_Ref_J109SMA.txt'
-    }
 
     _LMK04828_FILES = {
         '256.0_MTS': 'config/LMK04828_256.0_MTS.txt',
@@ -42,7 +37,6 @@ def _patch_xrfclk_lmk():
     }
 
     _CLOCK_CONFIG_DICT = {
-    'lmk04208': _LMK04208_FILES,
     'lmk04828': _LMK04828_FILES,
     'lmx2594': _LMX2594_FILES
     }
@@ -56,12 +50,15 @@ def _patch_xrfclk_lmk():
 def configure(programming_key: str | None = None, clock_source: str| None = None):
     """
 
+    Program the RFSoC4x2 LMK04828 and LMX2594 clock chips. Any other board
+    raises ValueError.
+
     Args:
-        programming_key: Ignored on the ZCU111.
-            '4.096GSPS_MTS' MTS compatible with 4.096 GSPS Sampling Fequency (RFSoC4x2 Only)
+        programming_key:
+            '4.096GSPS_MTS' MTS compatible with 4.096 GSPS Sampling Fequency
             '4.096GSPS_MTS_dualloop'
             '4.096GSPS_MTS_direct'
-            '5.000GSPS_MTS' MTS compatible with 5.000 GSPS Sampling Frequency (RFSoC4x2 Only)
+            '5.000GSPS_MTS' MTS compatible with 5.000 GSPS Sampling Frequency
         clock_source: internal | external | None. External pulls LMK clock source from 10 MHz Ref
 
     Returns: Nothing
@@ -102,14 +99,9 @@ def configure(programming_key: str | None = None, clock_source: str| None = None
                 getLogger(__name__).debug('setting lmk to use internal 10 MHz reference')
                 xrfclk.xrfclk._write_LMK_regs([0x1471a], lmk)
 
-    elif board_name == 'ZCU111':
-        if clock_source == 'external':
-            xrfclk.set_ref_clks(lmk_freq='122.88_viaext10M', lmx_freq=409.6)
-        else:
-            xrfclk.set_ref_clks(lmk_freq=122.88, lmx_freq=409.6)
-
     else:
-        raise ValueError('Unknown board name. Cannot proceed with clock programming.')
+        raise ValueError(f'Unsupported board {board_name!r}: clock programming '
+                         'is implemented for the RFSoC4x2 only.')
 
     _clock_reference = clock_source
     _source = programming_key

@@ -17,7 +17,7 @@ from mkidgen3.drivers.iqtransform import (IQTransform, decode_control,
                                           CLAMP_THRESHOLD_RESET)
 
 # Word values this bitstream reports (handoff s1.1), assembled LSB-first.
-VERSION_WORD = 0x01889401
+VERSION_WORD = 0x01989401      # version 1, 4 lanes, 9 beat bits, 8 cols, latency 25
 FORMAT_WORD = 0x2CA231AF
 FORMAT2_WORD = 0x0830DB08
 
@@ -82,9 +82,9 @@ def a_valid_table():
 
 
 def test_decoders_match_the_bitstream():
-    assert decode_version(VERSION_WORD) == dict(EXPECTED_VERSION, latency=24)
+    assert decode_version(VERSION_WORD) == EXPECTED_VERSION
     assert decode_version(VERSION_WORD) == dict(version=1, lanes=4, beat_bits=9,
-                                                columns=8, latency=24)
+                                                columns=8, latency=25)
     assert decode_format(FORMAT_WORD) == EXPECTED_FORMAT
     assert decode_format(FORMAT_WORD) == dict(in_frac=15, out_frac_rad=13,
                                               c_frac=12, off_frac=4, guard=10,
@@ -108,22 +108,23 @@ def test_check_identity_accepts_this_bitstream():
     FakeTransform().check_identity()
 
 
-def test_check_identity_accepts_the_latency_25_finish_stage():
-    # 2026-08-27 BxBFFT v6 build: one more register in the finish stage,
-    # same arithmetic, TRANSFORM_VERSION still 1. Latency is bits 27:20.
-    word_25 = (VERSION_WORD & ~(0xff << 20)) | (25 << 20)
-    t = FakeTransform(version=word_25)
-    t.check_identity()
+def test_the_supported_latency_is_25():
+    # Latency is bits 27:20 of the Version word; the supported build's
+    # registered finish stage reports 25.
+    t = FakeTransform()
+    assert (VERSION_WORD >> 20) & 0xff == 25
     assert t.status()['latency'] == 25
 
 
-def test_check_identity_rejects_an_unknown_latency():
-    word_26 = (VERSION_WORD & ~(0xff << 20)) | (26 << 20)
-    with pytest.raises(RuntimeError, match='latency=26'):
-        FakeTransform(version=word_26).check_identity()
+@pytest.mark.parametrize('latency', (24, 26))
+def test_check_identity_rejects_any_other_latency(latency):
+    # 24 is what builds before the registered finish stage reported.
+    word = (VERSION_WORD & ~(0xff << 20)) | (latency << 20)
+    with pytest.raises(RuntimeError, match=f'latency={latency}'):
+        FakeTransform(version=word).check_identity()
 
 
-@pytest.mark.parametrize('reg,word', [('version', 0x01889402),
+@pytest.mark.parametrize('reg,word', [('version', 0x01989402),
                                       ('fmt', 0x2CA231AE),
                                       ('fmt2', 0x0830DB07)])
 def test_check_identity_raises_on_any_field_mismatch(reg, word):
@@ -253,7 +254,7 @@ def test_status_reports_every_readable_field():
     t = FakeTransform()
     s = t.status()
     assert s['version'] == 1 and s['lanes'] == 4 and s['beat_bits'] == 9
-    assert s['columns'] == 8 and s['latency'] == 24
+    assert s['columns'] == 8 and s['latency'] == 25
     assert s['in_frac'] == 15 and s['recip_frac'] == 22 and s['n_bits'] == 16
     assert s['bypass'] is False and s['pending'] is False
     assert s['write_bank'] is True and s['overflow'] == 0
