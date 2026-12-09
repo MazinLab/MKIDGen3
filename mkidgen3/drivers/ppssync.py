@@ -58,6 +58,42 @@ class PPSMode(Enum):
     """Starts on the next SYSREF edge then lets the counter run free"""
 
 
+# The modes this driver will put the engine in. FORCE_START loads the system
+# time and counts from the board clock; STOPPED is the engine off. The four
+# modes that start or roll over on a PPS or SYSREF edge are refused: PPS
+# synchronization has not been commissioned on this gateware. Its holdover
+# (rolling over without an edge) does not work, a restart after a PPS-mode
+# run can add a spurious second, and the PPS delay counter runs on
+# (Gen3builds reviews/d2-15-review-evaluation-2026-12-08.md, section 2.3
+# item 10). None of that logic executes in FORCE_START. Extend this tuple
+# when the gateware is fixed and the modes have been validated on a board.
+COMMISSIONED_MODES = (PPSMode.STOPPED, PPSMode.FORCE_START)
+
+
+class PPSModeNotCommissioned(NotImplementedError):
+    """A PPS mode other than FORCE_START (or STOPPED) was requested."""
+
+
+def require_commissioned(mode):
+    """Return ``mode`` if the driver will select it, else raise.
+
+    Every entry point that selects an engine mode goes through here:
+    ``PPSSync.start_engine``, ``PPSSync.sample_skew`` and assignment to
+    ``PPSSync.mode``.
+    """
+    if not isinstance(mode, PPSMode):
+        raise TypeError(f'mode must be a PPSMode, got {mode!r}')
+    if mode not in COMMISSIONED_MODES:
+        raise PPSModeNotCommissioned(
+            f'PPS mode {mode.name} is not commissioned and is refused. On this '
+            'gateware the PPS holdover does not work, a restart after a '
+            'PPS-mode run can add a spurious second, and the PPS delay '
+            'counter runs on (d2-15-review-evaluation-2026-12-08, section 2.3 '
+            'item 10). Use PPSMode.FORCE_START, which starts the counters '
+            'from the system time and executes none of that logic.')
+    return mode
+
+
 class CaptureMode(Enum):
     """Enumerates counter capture modes."""
 
@@ -137,7 +173,15 @@ class PPSSync(DefaultIP):
         timeout=5,
         poll=0,
     ):
-        """Starts the PPS engine in varius modes
+        """Starts the PPS engine
+
+        ONLY ``PPSMode.FORCE_START`` IS ACCEPTED (and ``PPSMode.STOPPED``,
+        which stops the engine). Every other mode, the default included,
+        raises PPSModeNotCommissioned before any register is touched, so a
+        refused call leaves a running engine running: see COMMISSIONED_MODES
+        at the top of this module for why. Pass the mode explicitly. What
+        follows about the PPS modes describes the intended behaviour once
+        they are commissioned.
 
         This will configure the PPS engine and provides the tools needed to
         achieve board to board timestamp synchronization.
@@ -211,6 +255,8 @@ class PPSSync(DefaultIP):
           a small amount of floating point math can be done in python in
           under a second
         """
+        require_commissioned(mode)   # before anything is written
+
         self.mode = PPSMode.STOPPED
         self.pps_source = pps_source
         self.delay_ns = 0
@@ -316,6 +362,9 @@ class PPSSync(DefaultIP):
         accurate to less than 50 microseconds with the system under reasonable
         load.
 
+        Refused with PPSModeNotCommissioned: it works by starting the engine
+        in PPS_SYNC, which is not commissioned (see COMMISSIONED_MODES).
+
         Parameters
         ----------
         timeout : int or float
@@ -330,6 +379,7 @@ class PPSSync(DefaultIP):
         skew : int
             The skew between the PPS Edge and the system time in nanoseconds
         """
+        require_commissioned(PPSMode.PPS_SYNC)
         assert (
             self.mode == PPSMode.STOPPED and self.delay_ns == 0
         ), "Turn off the counter, and set the delay to zero"
@@ -423,7 +473,20 @@ class PPSSync(DefaultIP):
     started = registers.field_bool(0, _counter_status_reg)
     captured = registers.field_bool(8, _counter_status_reg)
 
-    mode = registers.field_enum(slice(0, 4), PPSMode, _mode_reg)
+    _mode = registers.field_enum(slice(0, 4), PPSMode, _mode_reg)
+
+    @property
+    def mode(self):
+        """The engine mode last written (a PPSMode)."""
+        return self._mode
+
+    @mode.setter
+    def mode(self, value):
+        # The mode field of the register, behind the same gate as
+        # start_engine: assigning a mode that is not commissioned raises
+        # PPSModeNotCommissioned and writes nothing.
+        self._mode = require_commissioned(value)
+
     capture_mode = registers.field_enum(slice(8, 10), CaptureMode, _mode_reg)
     sanity_mode = registers.field_enum(slice(16, 19), SanityMode, _mode_reg)
     pps_source = registers.field_enum(slice(24, 27), PPSSource, _mode_reg)

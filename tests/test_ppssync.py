@@ -2,16 +2,30 @@
 
 gen3d starts the engine only as
 ``start_engine(PPSMode[...], skew=..., clk_period_ns=...)`` with FORCE_START.
-The first tests pin that path. The rest cover the three defects fixed in the
-PPS modes, none of which FORCE_START could reach with a different result.
+The first tests pin that path.
+
+Every other mode is refused: PPS synchronization is not commissioned on this
+gateware (holdover does not work, a restart after a PPS-mode run can add a
+spurious second; d2-15-review-evaluation-2026-12-08, section 2.3 item 10).
+The second group checks the refusal at each entry point that selects a mode.
+
+The last group keeps the three defects fixed in the PPS-mode code from
+coming back. That code is unreachable while the modes are refused, so those
+tests open the gate for themselves (the ``commissioned`` fixture); they say
+nothing about the gateware, only that the driver logic is right for the day
+the modes are commissioned.
 """
 from types import SimpleNamespace
 
 import pytest
 
 from mkidgen3.drivers import ppssync
-from mkidgen3.drivers.ppssync import (NS_PER_SEC, PPSMode, PPSSource, PPSSync,
-                                      SanityMode)
+from mkidgen3.drivers.ppssync import (COMMISSIONED_MODES, NS_PER_SEC, PPSMode,
+                                      PPSModeNotCommissioned, PPSSource,
+                                      PPSSync, SanityMode)
+
+REFUSED_MODES = (PPSMode.PPS_FREERUN, PPSMode.PPS_SYNC, PPSMode.SYSREF_SYNC,
+                 PPSMode.SYSREF_FREERUN)
 
 
 class Reg:
@@ -125,9 +139,108 @@ def test_force_start_times_out_if_the_engine_never_starts(rig):
                              poll=0.1)
 
 
+# --- every mode but FORCE_START is refused -----------------------------------
+
+def _all_writes(rig):
+    return [w for reg in vars(rig.regs).values() for w in reg.writes]
+
+
+def test_the_enum_keeps_all_its_members():
+    # gen3d indexes PPSMode by name; the refusal is in the driver, not here.
+    assert [m.name for m in PPSMode] == ['STOPPED', 'FORCE_START',
+                                         'PPS_FREERUN', 'PPS_SYNC',
+                                         'SYSREF_SYNC', 'SYSREF_FREERUN']
+    assert PPSMode['PPS_SYNC'] is PPSMode.PPS_SYNC
+    assert COMMISSIONED_MODES == (PPSMode.STOPPED, PPSMode.FORCE_START)
+    assert set(REFUSED_MODES) == set(PPSMode) - set(COMMISSIONED_MODES)
+
+
+@pytest.mark.parametrize('mode', REFUSED_MODES)
+def test_start_engine_refuses_the_uncommissioned_modes(rig, mode):
+    with pytest.raises(PPSModeNotCommissioned,
+                       match=rf'{mode.name} is not commissioned.*FORCE_START'):
+        rig.pps.start_engine(mode, skew=0, clk_period_ns=1.953125)
+    assert _all_writes(rig) == []            # refused before any register
+    assert rig.armed_at == []
+    assert not rig.pps.started_event.is_set()
+
+
+def test_the_refusal_is_a_not_implemented_error():
+    assert issubclass(PPSModeNotCommissioned, NotImplementedError)
+
+
+def test_start_engine_default_mode_is_refused(rig):
+    # The default is PPS_SYNC. It is left that way on purpose: an explicit
+    # error is better than silently free-running when a lock was expected.
+    with pytest.raises(PPSModeNotCommissioned, match='PPS_SYNC'):
+        rig.pps.start_engine()
+    assert _all_writes(rig) == []
+
+
+@pytest.mark.parametrize('mode', REFUSED_MODES)
+def test_a_refused_start_leaves_a_running_engine_running(rig, mode):
+    rig.pps.start_engine(PPSMode.FORCE_START, skew=0)
+    before = {name: (reg.value, len(reg.writes))
+              for name, reg in vars(rig.regs).items()}
+    with pytest.raises(PPSModeNotCommissioned):
+        rig.pps.start_engine(mode, skew=0)
+    assert before == {name: (reg.value, len(reg.writes))
+                      for name, reg in vars(rig.regs).items()}
+    assert _mode_fields(rig.regs.mode_reg.value)['mode'] is PPSMode.FORCE_START
+    assert rig.pps.started and rig.pps.started_event.is_set()
+
+
+def test_sample_skew_is_refused(rig):
+    with pytest.raises(PPSModeNotCommissioned, match='PPS_SYNC'):
+        rig.pps.sample_skew(timeout=1, poll=0.01)
+    assert _all_writes(rig) == []
+
+
+@pytest.mark.parametrize('mode', REFUSED_MODES)
+def test_assigning_an_uncommissioned_mode_is_refused(rig, mode):
+    with pytest.raises(PPSModeNotCommissioned, match=mode.name):
+        rig.pps.mode = mode
+    assert _all_writes(rig) == []
+
+
+def test_mode_attribute_still_takes_the_commissioned_modes(rig):
+    rig.pps.mode = PPSMode.FORCE_START
+    assert rig.pps.mode is PPSMode.FORCE_START
+    assert rig.regs.mode_reg.value & 0xf == 1
+    rig.pps.mode = PPSMode.STOPPED
+    assert rig.pps.mode is PPSMode.STOPPED
+    assert rig.regs.mode_reg.value & 0xf == 0
+
+
+def test_stopping_is_always_allowed(rig):
+    rig.pps.start_engine(PPSMode.FORCE_START, skew=0)
+    rig.pps.start_engine(PPSMode.STOPPED)
+    assert _mode_fields(rig.regs.mode_reg.value)['mode'] is PPSMode.STOPPED
+    assert not rig.pps.started_event.is_set()
+    rig.pps.start_engine(PPSMode.FORCE_START, skew=0)
+    rig.pps.stop_engine()
+    assert rig.regs.mode_reg.value & 0xf == 0
+
+
+@pytest.mark.parametrize('not_a_mode', (3, 'PPS_SYNC', None))
+def test_a_mode_must_be_a_ppsmode(rig, not_a_mode):
+    with pytest.raises(TypeError):
+        rig.pps.start_engine(not_a_mode)
+    assert _all_writes(rig) == []
+
+
+# --- the PPS-mode code, with the gate opened ---------------------------------
+# Unreachable in use while the modes are refused. These keep the three fixed
+# defects fixed for when the modes are commissioned.
+
+@pytest.fixture
+def commissioned(monkeypatch):
+    monkeypatch.setattr(ppssync, 'COMMISSIONED_MODES', tuple(PPSMode))
+
+
 # --- defect 1: start_after in seconds was compared with time_ns() ------------
 
-def test_pps_sync_waits_until_200ms_before_the_chosen_second(rig):
+def test_pps_sync_waits_until_200ms_before_the_chosen_second(rig, commissioned):
     rig.pps.start_engine(PPSMode.PPS_SYNC, skew=0, poll=0.01)
     # now = ...000.30, so the next whole second is ...001 and the engine must
     # not be armed before ...000.80. The old comparison armed it at once.
@@ -138,7 +251,7 @@ def test_pps_sync_waits_until_200ms_before_the_chosen_second(rig):
     assert rig.armed_at[0] >= 1_700_000_000.80 - 1e-6
 
 
-def test_pps_sync_late_in_the_second_skips_to_the_one_after(rig):
+def test_pps_sync_late_in_the_second_skips_to_the_one_after(rig, commissioned):
     rig.clock.now = 1_700_000_000.80                 # +1 s lands at .80 > .75
     rig.pps.start_engine(PPSMode.PPS_SYNC, skew=0, poll=0.01)
     assert rig.regs.load_secs_reg.value == 1_700_000_002
@@ -147,7 +260,8 @@ def test_pps_sync_late_in_the_second_skips_to_the_one_after(rig):
 
 # --- defect 2: sample_skew passed timeout and poll as start_second and skew --
 
-def test_sample_skew_passes_timeout_and_poll_by_name(rig, monkeypatch):
+def test_sample_skew_passes_timeout_and_poll_by_name(rig, monkeypatch,
+                                                     commissioned):
     calls = []
 
     def record(self, mode=None, *args, **kwargs):
@@ -166,7 +280,7 @@ def test_sample_skew_passes_timeout_and_poll_by_name(rig, monkeypatch):
         skew=0, pps_source=PPSSource.PPS1, timeout=3, poll=0.05))]
 
 
-def test_pps_sync_samples_the_skew_once_and_keeps_the_source(rig):
+def test_pps_sync_samples_the_skew_once_and_keeps_the_source(rig, commissioned):
     # skew=None in a PPS mode samples the skew through a nested start, which
     # must not recurse and must not leave the default source selected.
     rig.pps.start_engine(PPSMode.PPS_SYNC, pps_source=PPSSource.PPS1,
