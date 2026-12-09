@@ -215,6 +215,10 @@ class _Reg:
     BASELINE_HOLDOFF = 13    # n[15:0], us units
     BASELINE_READ = 14       # bin[10:0]
     BASELINE_VALUE = 15      # baseline[15:0], RO, <=2us stale
+    RECORD_VERSION = 16      # version[7:0], lanes[11:8], beat_bits[15:12]
+    # Present from the eventq64 gateware on; the words read 0 before that.
+    DROP_COUNTERS = 20       # 4 words: queue lane0, queue lane1, output lane0, output lane1
+    QUEUE_STATUS = 24        # depth[7:0], high_water lane0[15:8], lane1[23:16], READ RESTARTS THE MARKS
     TRIG_DMA = 4096
     POSTAGE_DMA = 4352
     # HuskyDMA bank layout (relative to bank base)
@@ -308,12 +312,18 @@ class _HuskyDMA:
     def flush(self):
         """Set the DMAControl flush bit.
 
-        WARNING: this is a NO-OP in the current gateware. The flush field
-        exists in the register map but is not connected to any logic in
-        AXIDMA.elaborate - it cannot force a partial chunk to complete or
-        retire a queued address. Kept for forward compatibility with a
-        future gateware that implements it; do not rely on it for recovery
-        (use the capture methods' buffer parking instead).
+        Implemented in gateware from the trigfix build (Gen3builds 85d4087)
+        on: everything buffered is written out, the last burst is completed
+        with all-ones pad records (the buffer sentinel), the buffer in use is
+        retired so later data goes to the next queued address, and the bit
+        clears itself. From the flushack build (8aa855b) the bit clears only
+        after the memory has acknowledged every burst, so the buffer can be
+        read as soon as the bit reads 0. With data buffered and no address
+        queued the bit stays set until one is pushed.
+
+        On older gateware the bit is not connected and this is a NO-OP. The
+        capture methods in this class still assume that and park buffers
+        instead of flushing.
         """
         self._p.write((self._b + _Reg.DMA_CONTROL) * 4,
                       (self.buffer_size & 0xffffff) | (1 << 24))
@@ -465,6 +475,62 @@ class TriggerSubsystemV2(DefaultIP):
         self.write(_Reg.BASELINE_READ * 4, int(bin) & 0x7ff)
         v = self.read(_Reg.BASELINE_VALUE * 4) & 0xffff
         return int(np.int16(v))
+
+    # ---------- loss accounting (eventq64 gateware and later) ----------
+    @property
+    def has_drop_counters(self):
+        """True if this bitstream has the DropCounters and QueueStatus
+        registers (a per-lane event queue ahead of the peak estimator).
+
+        Detected once per driver instance from QueueStatus.depth, which is
+        nonzero only when the queue exists. The read is safe on every
+        bitstream that binds this driver: the trigger subsystem's AXI bridge
+        answers any word in the s_axi_ctrl bank after a fixed three clocks,
+        and words that hold no register read 0. The detection read restarts
+        the queue high-water marks once.
+        """
+        cached = getattr(self, '_has_drop_counters', None)
+        if cached is None:
+            cached = (int(self.read(_Reg.QUEUE_STATUS * 4)) & 0xff) != 0
+            self._has_drop_counters = cached
+        return cached
+
+    @property
+    def drop_counters(self):
+        """Events lost in the trigger core, by cause and lane (lane =
+        bin & 1), or None on a bitstream without the registers.
+
+        Returns dict(queue=(lane0, lane1), output=(lane0, lane1)). Each value
+        is a free-running 32-bit count that wraps and is never cleared, so
+        take differences modulo 2**32. The four come from the same clock:
+        reading the first word latches the other three, so the words are read
+        in ascending order.
+
+        queue:  the event finalized while the lane's event queue was full.
+        output: the record was ready while the previous one had not been
+                accepted (back-pressure from the DMA or cuber path).
+
+        The chunk header ``dropped`` flag is set by either cause.
+        """
+        if not self.has_drop_counters:
+            return None
+        w = [int(self.read((_Reg.DROP_COUNTERS + i) * 4)) & 0xffffffff for i in range(4)]
+        return dict(queue=(w[0], w[1]), output=(w[2], w[3]))
+
+    @property
+    def queue_status(self):
+        """Event queue depth and per-lane high-water marks, or None on a
+        bitstream without the registers.
+
+        Returns dict(depth=int, high_water=(lane0, lane1)). A mark is the
+        most entries the lane's queue has held, 0 to depth + 1, since this
+        register was last read. READING RESTARTS THE MARKS from the present
+        level, so give the register a single reader while a stream is live.
+        """
+        if not self.has_drop_counters:
+            return None
+        v = int(self.read(_Reg.QUEUE_STATUS * 4))
+        return dict(depth=v & 0xff, high_water=((v >> 8) & 0xff, (v >> 16) & 0xff))
 
     # ---------- photon capture ----------
     @property
