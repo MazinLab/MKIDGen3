@@ -101,7 +101,8 @@ def test_dac_table_bin_to_res_ddc_phasematch(board):
 
     bintores = board.module('mkidgen3.drivers.bintores').BinToResIP
     assert _accepts(bintores.configure, bins=[0] * 2048)
-    assert bintores.bindto == ['mazinlab:mkidgen3:bin_to_res:1.36']
+    assert bintores.bindto == ['xilinx.com:module_ref:bin2res:1.0',
+                               'mazinlab:mkidgen3:bin_to_res:1.36']
 
     ddc = board.module('mkidgen3.drivers.ddc').ThreepartDDC
     assert _accepts(ddc.configure, tones=[1e6], phase_offset=[0.0],

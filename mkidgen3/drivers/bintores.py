@@ -5,7 +5,9 @@ from mkidgen3.opfb import opfb_bin_number
 
 class BinToResIP(DefaultIP):
     resmap_addr = 0x1000
-    bindto = ['mazinlab:mkidgen3:bin_to_res:1.36']
+    # The RTL block (rtl/bin2res.v in the gateware) and the HLS block it replaced
+    # have the same register map and give the same output beat for beat.
+    bindto = ['xilinx.com:module_ref:bin2res:1.0', 'mazinlab:mkidgen3:bin_to_res:1.36']
 
     def __init__(self, description):
         """

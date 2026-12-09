@@ -19,7 +19,7 @@ from xml.etree import ElementTree
 
 import pytest
 
-ARTIFACT = 'bxbchan_v3_w12_sf15_mfscale_eventq64_rev1208_d2t15_closed'
+ARTIFACT = 'bxbchan_v3_w12_sf15_mfscale_eventq64_rev1208_bin2res_d2t15_closed'
 
 
 def _find_hwh():
@@ -123,11 +123,19 @@ EXPECTED_HIERARCHY_DRIVERS = {
     'rfdc': 'RFDCHierarchy',
 }
 
+EITHER_BIN_TO_RES = {'xilinx.com:module_ref:bin2res:1.0',
+                     'mazinlab:mkidgen3:bin_to_res:1.36'}
+
+
 def test_every_bindto_vlnv_is_a_cell_of_the_design(board, design):
     # Exact string comparison, as pynq does it: 'axis2mm: 1.0' with a stray
     # space, or 'MazinLab' against 'mazinlab', binds nothing.
-    stale = sorted(set(board.pynq.ip_drivers) - design.vlnvs)
+    stale = sorted(set(board.pynq.ip_drivers) - design.vlnvs - EITHER_BIN_TO_RES)
     assert not stale, f'bindto entries that match no cell in {HWH.name}: {stale}'
+    # The eventq64_rev1208 build has the HLS block and the bin2res build the
+    # RTL one. Both builds are in use until the bin2res build has passed on a
+    # board, so the driver names both and a design holds exactly one.
+    assert len(EITHER_BIN_TO_RES & design.vlnvs) == 1
 
 
 def test_each_addressed_cell_gets_its_driver(board, design):
@@ -155,6 +163,7 @@ def test_the_registered_vlnvs_are_exactly_these(board):
         'xilinx.com:ip:axi_fifo_mm_s:4.3': 'AxisFIFO',
         'xilinx.com:ip:axis_switch:1.1': 'AxisSwitch',
         'xilinx.com:module_ref:axis2mm:1.0': 'AXIS2MMIP',
+        'xilinx.com:module_ref:bin2res:1.0': 'BinToResIP',
         'xilinx.com:module_ref:iq_transform:1.0': 'IQTransform',
         'xilinx.com:module_ref:trigger_subsystem:1.0': 'TriggerSubsystemV2',
     }
