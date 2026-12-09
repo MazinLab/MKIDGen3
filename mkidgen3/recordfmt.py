@@ -128,13 +128,66 @@ FIR_SETS_BY_VERSION = {2: 512, 3: 1024}
 FIR_QUADRATURES_BY_VERSION = {2: ('th2',), 3: ('th2', 'd2')}
 FIR_CONFIG_TDEST = 4
 
-# Single-tap unity. The filter's output stage keeps the top 22 bits of a
-# 37-bit accumulator (out = acc >> 15), so true unity is a tap of 2**15 --
-# and +32768 is not representable in signed 16 bits, so on the stage-2 build
-# unity is -32768 and passes the stream through INVERTED. Absorb the sign in
-# the template polarity: pulses must arrive negative-going at the trigger.
-# The v2 value is the historical one and is left alone.
-UNITY_TAP_BY_VERSION = {2: 32767, 3: -32768}
+# Coefficient words on the W12 build are signed 12 bits (FIR Compiler
+# Coefficient_Width 12, Coefficient_Fractional_Bits 0), and the scale stage
+# behind each FIR brings every lane to out = sat16(floor(acc / 2**11)): the
+# taps are Q11. The reload stream carries them in 16-bit words, of which the
+# core keeps the low 12, so a word outside this range is not refused by the
+# hardware -- it is truncated into a different coefficient. -32768, the
+# "unity" this module used to load, has zero low 12 bits: an all-zero filter.
+FIR_COEFF_BITS = 12
+FIR_COEFF_FRAC_BITS = 11
+FIR_COEFF_MIN = -(1 << (FIR_COEFF_BITS - 1))        # -2048
+FIR_COEFF_MAX = (1 << (FIR_COEFF_BITS - 1)) - 1     # +2047
+
+# Single-tap unity. True unity would be +2048, which 12 signed bits cannot
+# hold, so unity is +2047: the stream passes through NON-inverted, scaled by
+# 2047/2048. This is the value the control application's own unity bank
+# quantizes to, and "unity" has to mean the same bank everywhere.
+UNITY_TAP = FIR_COEFF_MAX
+UNITY_TAP_BY_VERSION = {2: 32767, 3: UNITY_TAP}
+
+
+def check_fir_coefficients(coefficients, label='coefficients'):
+    """Vet coefficient WORDS and return them as an int64 array.
+
+    Every word must be an integer in [FIR_COEFF_MIN, FIR_COEFF_MAX]. Anything
+    else raises ValueError naming the first offender, so nothing out of range
+    can reach a reload packet. Floats are refused even when integral: a
+    fractional template has to go through quantize_fir_coefficients first,
+    and guessing which was meant is how a Q15 bank ends up in a Q11 filter.
+    """
+    a = np.asarray(coefficients)
+    if a.dtype.kind not in 'iu':
+        raise ValueError(
+            f'{label} must be integer coefficient words, got dtype {a.dtype}; '
+            'quantize fractional values with quantize_fir_coefficients')
+    # Compare before any cast: uint64 does not fit int64, and a wrapping cast
+    # would turn a huge word into a legal-looking negative one.
+    bad = a > FIR_COEFF_MAX
+    if a.dtype.kind == 'i':
+        bad |= a < FIR_COEFF_MIN
+    if bad.any():
+        first = int(np.flatnonzero(bad.ravel())[0])
+        index = [int(i) for i in np.unravel_index(first, a.shape)]
+        raise ValueError(
+            f'{label}{index} = {int(a.ravel()[first])} is outside the '
+            f'{FIR_COEFF_BITS}-bit coefficient range '
+            f'[{FIR_COEFF_MIN}, {FIR_COEFF_MAX}]')
+    return a.astype(np.int64)
+
+
+def quantize_fir_coefficients(values):
+    """Fractional taps in [-1, 1] -> Q11 coefficient words (int16).
+
+    Round to nearest, ties toward +infinity, saturating: +1.0 becomes +2047
+    (the unity tap) and -1.0 becomes -2048.
+    """
+    v = np.asarray(values, dtype=np.float64)
+    if v.size and np.abs(v).max() > 1:
+        raise ValueError('fractional coefficients must lie in [-1, 1]')
+    q = np.floor(v * (1 << FIR_COEFF_FRAC_BITS) + 0.5)
+    return np.clip(q, FIR_COEFF_MIN, FIR_COEFF_MAX).astype(np.int16)
 
 
 def fir_lane(res_id, version):
@@ -331,29 +384,39 @@ def fir_reload_packet(res_id, taps, version, expected_taps=FIR_TAPS,
                       tdest=None):
     """Build one reload packet: set number, then destination taps reversed.
 
-    ``taps`` are already in coefficient word form (plain signed 16-bit
-    integers -- the FIRs are configured with Coefficient_Fractional_Bits 0,
-    so the IP does no rescaling). Use :func:`fir_reload_last_bytes` for the
-    FIFO transfer's final-word byte count.
+    ``taps`` are coefficient words: signed integers in [FIR_COEFF_MIN,
+    FIR_COEFF_MAX] (the FIRs are configured with Coefficient_Fractional_Bits
+    0, so the IP does no rescaling). Every packet the driver sends is built
+    here, and a word outside that range raises ValueError rather than being
+    truncated by the core into a different coefficient. ``taps[0]`` is the
+    newest sample (lag 0); it goes out last. Use
+    :func:`fir_reload_last_bytes` for the FIFO transfer's final-word byte
+    count.
     """
     v = check_version(version)
     t = np.asarray(taps)
     expected_taps = int(expected_taps)
+    destination = '' if tdest is None else f' for TDEST {int(tdest)}'
     if t.ndim != 1 or t.size != expected_taps:
-        destination = '' if tdest is None else f' for TDEST {int(tdest)}'
         raise ValueError(
             f'FIR reload{destination} expected {expected_taps} taps '
             f'({expected_taps + 1} words), got {t.size} taps '
             f'({t.size + 1} words)'
         )
+    t = check_fir_coefficients(
+        t, f'FIR reload{destination} channel {int(res_id)} taps')
     words = np.zeros(expected_taps + 1, dtype=np.uint16)
     words[0] = fir_set(res_id, v)
-    words[1:] = (t.astype(np.int64)[::-1] & 0xffff).astype(np.uint16)
+    words[1:] = (t[::-1] & 0xffff).astype(np.uint16)
     return pack16_to_32(words)
 
 
 def unity_coefficient_sets(n, version, n_res=N_RES, n_taps=FIR_TAPS):
-    """Rectangular int16 bank: unity on the first ``n`` channels, else zero."""
+    """Rectangular int16 bank: unity on the first ``n`` channels, else zero.
+
+    The unity tap is index 0, which is lag 0 (the newest sample) in both the
+    30-tap TH2 and the 15-tap D2 filters, so the two planes stay aligned.
+    """
     v = check_version(version)
     n_taps = int(n_taps)
     if n_taps <= 0:

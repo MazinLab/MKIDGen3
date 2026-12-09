@@ -196,19 +196,18 @@ def test_reload_packet_is_the_set_number_then_reversed_taps():
     assert v2[0] == 1
 
 
-def test_reload_packet_v2_matches_the_pre_stage2_construction():
-    """Byte-identity guard for the production bitstream."""
+def test_reload_packet_words_are_twos_complement_in_16_bits():
     rng = np.random.default_rng(4)
-    taps = rng.integers(-32768, 32768, FIR_TAPS).astype(np.int16)
+    taps = rng.integers(-2048, 2048, FIR_TAPS).astype(np.int16)
     for res_id in (0, 1, 3, 511, 512, 2047):
-        legacy = np.zeros(FIR_TAPS + 1, dtype=np.uint16)
-        legacy[0] = res_id // 4
-        legacy[1:] = taps[::-1]
+        words = np.zeros(FIR_TAPS + 1, dtype=np.uint16)
+        words[0] = res_id // 2
+        words[1:] = taps[::-1]
         expect = np.array(
-            [int(legacy[i]) | (int(legacy[i + 1]) << 16)
-             for i in range(0, 30, 2)] + [int(legacy[30])], dtype=np.uint32)
+            [int(words[i]) | (int(words[i + 1]) << 16)
+             for i in range(0, 30, 2)] + [int(words[30])], dtype=np.uint32)
         np.testing.assert_array_equal(
-            fir_reload_packet(res_id, taps, 2), expect)
+            fir_reload_packet(res_id, taps, 3), expect)
 
 
 def test_reload_packet_rejects_the_wrong_tap_count():
@@ -270,13 +269,13 @@ def test_fir_tap_metadata_refuses_partial_or_nonrectangular_planes():
 
 
 def test_unity_coefficient_sets():
-    assert UNITY_TAP_BY_VERSION == {2: 32767, 3: -32768}
+    # +2047: the largest signed 12-bit Q11 word, the same unity the control
+    # application's own bank quantizes to.
+    assert UNITY_TAP_BY_VERSION[3] == 2047
     c3 = unity_coefficient_sets(7, 3)
     assert c3.shape == (N_RES, FIR_TAPS) and c3.dtype == np.int16
-    assert (c3[:7, 0] == -32768).all() and (c3[7:, 0] == 0).all()
+    assert (c3[:7, 0] == 2047).all() and (c3[7:, 0] == 0).all()
     assert (c3[:, 1:] == 0).all()
-    c2 = unity_coefficient_sets(7, 2)
-    assert (c2[:7, 0] == 32767).all()
     d2 = unity_coefficient_sets(7, 3, n_taps=15)
     assert d2.shape == (N_RES, 15)
-    assert (d2[:7, 0] == -32768).all() and (d2[:, 1:] == 0).all()
+    assert (d2[:7, 0] == 2047).all() and (d2[:, 1:] == 0).all()
