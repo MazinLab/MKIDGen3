@@ -1073,10 +1073,13 @@ class CaptureHierarchy(DefaultHierarchy):
             # n samples = t[ms] * 4.096e9[samples/sec]
             n = int(np.floor(n * 1e-3 * 4.096e9))
 
-        n -= n % 8
+        # The DMA writes whole 64 byte beats and a sample is 4 bytes, so a
+        # capture is a multiple of 16 samples. This rounded to 8, which made
+        # a request such as 24 samples one of 96 bytes that the arm refused.
+        n -= n % 16
 
         if n <= 0:
-            n = 8
+            n = 16
 
         # Compute capturesize, this is the number of adc samples to be written
         capture_bytes = n * 4
@@ -1232,9 +1235,13 @@ class CaptureHierarchy(DefaultHierarchy):
         if not decode:
             return buffer
 
-        th2, d2 = decode_phase_pairs(buffer, n_groups)
-        # The transfer completed, so nothing is writing: plain release.
-        self._release(buffer, False, 'paired phase capture')
+        # The transfer completed, so nothing is writing: plain release. In a
+        # finally, so a decode that raises does not leave the PL DDR span
+        # reserved until the buffer is garbage collected.
+        try:
+            th2, d2 = decode_phase_pairs(buffer, n_groups)
+        finally:
+            self._release(buffer, False, 'paired phase capture')
         return th2, d2, phase_pair_channels(kept)
 
     def ddc_compare_cap(self, n_points=1024):
@@ -1299,16 +1306,25 @@ class _AXIS2MM:
 
     @property
     def tlast_syncd(self):
-        """True if the DMA is framed on incoming packet (TLAST) boundaries.
+        """True if the last beat the DMA took ended a packet (TLAST).
 
-        axis2mm is built with OPT_TLAST_SYNC=1: when it loses alignment it
-        holds TREADY high and discards beats until the first one after a
-        TLAST. A transfer that completes while this reads False was framed
-        against the wrong beat, so its data is *shifted*, not merely noisy.
-        For a continuous stream that is harmless -- you just captured a
-        window starting one beat late. For a structured burst where beat
-        index encodes identity (iq_sweep_acc emits one channel per beat)
-        it is silent corruption, so callers of those captures must check it.
+        axis2mm is built with OPT_TLAST_SYNC=1 and OPT_TREADY_WHILE_IDLE=1.
+        While idle it takes and discards its input, and this flag follows
+        that stream beat by beat: True right after a beat with TLAST, False
+        after any other. So on a tap that runs all the time (adc, rawiq,
+        ddciq, filtphase) the flag read after a capture describes the live
+        stream at the moment of the read, not the capture that just ended,
+        and it says nothing about how that capture was framed.
+
+        What it does decide is the next arm. A DMA armed while the flag is
+        False discards beats until one with TLAST has passed and starts with
+        the beat after it. On a running tap that only delays the start to
+        the next packet boundary. On the sweep route, which is silent except
+        for the result burst, the only TLAST is the end of the burst, so the
+        whole burst is discarded (see CaptureHierarchy._frame_sweep_stream,
+        which is why the flag is checked before a sweep is armed). A route
+        change cuts the old stream wherever it is, usually inside a packet,
+        and leaves the flag False.
         """
         return not self.cmd_ctrl_reg['r_tlast_syncd_n']
 

@@ -225,3 +225,20 @@ def test_set_output_leaves_en_frac_matching_the_divider(
     assert (chip.regs[2] >> 5) & 0xFFFF == nint
     assert (chip.regs[3] >> 5) & 0x1FFFFFF == nfrac
     assert any(address == 2 and value >> 31 for address, value in chip.writes)
+
+
+# --- the register cache must not outlive a power cycle -----------------------
+
+@pytest.mark.parametrize('cycle', ('power_on', 'power_off'))
+def test_a_power_cycle_makes_the_next_register_write_reach_the_chip(rig, cycle):
+    device, sent = rig
+    writes = []
+    device._trf_set_reg = lambda address, value: writes.append((address, value))
+    device._trf_get_reg = lambda address: 0
+    reg = device.trf_control.r4
+    reg.__set__(None, 0x5a5a)
+    reg.__set__(None, 0x5a5a)                    # same value: cached, one write
+    assert writes == [(4, 0x5a5a)]
+    getattr(device, cycle)()
+    reg.__set__(None, 0x5a5a)                    # the chip may hold anything now
+    assert writes == [(4, 0x5a5a), (4, 0x5a5a)]

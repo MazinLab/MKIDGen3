@@ -586,3 +586,33 @@ def test_force_drop_refuses_what_the_register_cannot_hold(board, bad):
     with pytest.raises(ValueError, match='n must be in'):
         upsizer.force_drop(bad)
     assert upsizer.mmio.words == {}
+
+
+# --- ADC capture size and the decode buffer ----------------------------------
+
+@pytest.mark.parametrize('asked, got', [(1, 16), (17, 16), (24, 16), (40, 32), (4096, 4096)])
+def test_capture_adc_rounds_to_whole_dma_beats(rig, asked, got):
+    capture, fakes = rig
+    assert capture.capture_adc(asked).shape == (got, 2)
+    assert fakes.axis2mm.starts[-1][1] == got * 4
+    assert fakes.axis2mm.starts[-1][1] % 64 == 0
+
+
+def test_a_decode_that_raises_still_releases_the_capture_buffer(rig, board, monkeypatch):
+    capture, fakes = rig
+    module = board.module('mkidgen3.drivers.capture')
+    released = []
+    release = capture._release
+
+    def recording_release(buffer, writing, what, **kwargs):
+        released.append(what)
+        return release(buffer, writing, what, **kwargs)
+
+    def broken_decode(buffer, n_groups):
+        raise ValueError('not a whole frame')
+
+    monkeypatch.setattr(capture, '_release', recording_release)
+    monkeypatch.setattr(module, 'decode_phase_pairs', broken_decode)
+    with pytest.raises(ValueError, match='not a whole frame'):
+        capture.capture_phase_pairs(4, groups=[0, 1], decode=True)
+    assert released == ['paired phase capture']

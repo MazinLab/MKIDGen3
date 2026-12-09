@@ -322,10 +322,16 @@ class IFBoard(SerialDevice):
     def power_off(self, save_settings=True):
         """Turn off IF board power, optionally saving the active settings"""
         self.send('IO0' + ('S' if save_settings else ''))
+        self.trf_control.invalidate_cache()
 
     def power_on(self):
         """Power up and load saved settings"""
         self.send('IO1')
+        # The board has just written its saved settings into the synthesizer,
+        # so what this driver remembers writing is no longer what the chip
+        # holds. Left in place, the cache suppressed writes the chip needed
+        # after a power cycle.
+        self.trf_control.invalidate_cache()
 
     def raw(self, cmd):
         """Send a raw serial command to the IF board and return the response"""
@@ -676,6 +682,16 @@ class TRF3765:
         self.__token = int.from_bytes(token_bytes(16), byteorder='big')
         self.f_ref = f_ref
         self.outputs = outputs
+
+    def invalidate_cache(self):
+        """Forget what was last read from or written to every register.
+
+        The next read of a register goes to the chip and the next write is
+        sent whatever its value. Call it when the chip's contents may have
+        changed behind the driver, as they do on a power cycle.
+        """
+        for reg in (self.r0, self.r1, self.r2, self.r3, self.r4, self.r5, self.r6):
+            reg.invalidate()
 
     def set_output(self, frequency: float | Fraction | TRFCalibrationCertificate, wait_for_lock: bool = True, fractional: Optional[bool] = None):
         if isinstance(frequency, TRFCalibrationCertificate):
