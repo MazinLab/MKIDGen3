@@ -7,7 +7,7 @@ from logging import getLogger
 from typing import Iterable
 
 from ..mkidpynq import N_IQ_GROUPS, MAX_CAP_RAM_BYTES, PL_DDR4_ADDR, \
-    HP0_WINDOWS, hp0_reachable, flush_transfer, arm_fault, \
+    flush_transfer, arm_fault, \
     CaptureBufferRelease, check_description_for  # config, overlay details
 from ..system_parameters import N_CHANNELS, N_IQ_GROUPS, N_PHASE_GROUPS, channel_to_iqgroup, channel_to_phasegroup, iqgroup_to_channel, phasegroup_to_channel, ADC_INPUT_WARN
 from ..util import ps_ram_sane, format_bytes
@@ -21,8 +21,8 @@ class _PLDDRBuffer(np.ndarray):
     """A capture buffer carved from the PL DDR4 window by ``_PLDDRPool``.
 
     Exists because zocl on this image ignores the bank index (bead dqyi,
-    2026-08-12): pynq's ``allocate(target=ddr4_0)`` lands in PS CMA, which a
-    DDR build's capture master cannot reach. Quacks like PynqBuffer where the
+    2026-08-12): pynq's ``allocate(target=ddr4_0)`` lands in PS CMA, which
+    the capture master cannot reach. Quacks like PynqBuffer where the
     capture paths care: ``device_address``, ``nbytes``, ``invalidate`` and
     ``flush`` (no-ops -- the /dev/mem mapping is non-cacheable, so CPU and
     MIG are always coherent), ``freebuffer``. Only the object the pool
@@ -268,112 +268,54 @@ class FilterPhase(DefaultIP):
 
 
 class CaptureNotSupported(RuntimeError):
-    """This overlay does not carry the IP a capture needs.
+    """The capture tap that was asked for does not exist.
 
-    NODDR builds drop the engineering capture taps (filter_iq_0/1,
-    filter_phase_0, the ADC capture slices) along with PL DDR4. Raised
-    instead of AttributeError so a daemon can map it to `unsupported`.
+    Raised instead of KeyError or AttributeError so a daemon can map it to
+    `unsupported`.
     """
 
 
 class CaptureHierarchy(DefaultHierarchy):
     """
-    Capture Hierarchy.
+    Capture hierarchy of the BxBChan stage-2 build.
 
-    Driver supports capture at up to five locations. They are numbered 1-5 in the source map in accordance with their
-    position on the axis switch. TODO: Need to standardize these keys and names
-    switch port: tap_name: description:
-    0: 'adc': connected to the output of the adc
-    1: 'rawiq': connected to the output of bin to res, can be used to look at the OPFB bins before the DDC
-    2: 'ddciq': connected to the output of the DDC before the lowpass
-    3: 'filtphase': connected to the output of matched filters
-    4: 'iqsweep': iq_sweep_acc hardware sweep accumulator result stream (overlays that have it)
-    5. 'debugpphase' placeholder for a filter_phase IP connected to 5th switch port
+    Five sources feed the capture switch. The tap names are the keys callers
+    use; the number is the switch input.
+
+    0: 'adc': ADC samples
+    1: 'rawiq': filter_iq_0, the output of bin_to_res (OPFB bins before the DDC)
+    2: 'ddciq': filter_iq_1, the output of the DDC before the lowpass
+    3: 'filtphase': filter_phase_0, the paired TH2/D2 phase tap ahead of the
+       matched filters (see capture_phase_pairs)
+    4: 'iqsweep': the iq_sweep_acc_0 result stream
+
+    Capture buffers live in PL DDR4 (capture/ddr4_0), the only memory the
+    capture master decodes.
     """
-    IQ_MAP = {'rawiq': 0, 'ddciq': 1, 'debugiq': 2}  #tap name MUST include 'iq' and shall not include 'phase'
-    PHASE_MAP = {'filtphase': 0, 'debugphase': 1} #tap name MUST include 'phase' and shall not include 'iq'
-    SOURCE_MAP = dict(adc=0, rawiq=1, ddciq=2, filtphase=3, iqsweep=4, debugphase=5)
+    IQ_MAP = {'rawiq': 0, 'ddciq': 1}  #tap name MUST include 'iq' and shall not include 'phase'
+    PHASE_MAP = {'filtphase': 0} #tap name MUST include 'phase' and shall not include 'iq'
+    SOURCE_MAP = dict(adc=0, rawiq=1, ddciq=2, filtphase=3, iqsweep=4)
     USE_CACHEABLE_BUFFERS = True
 
     def __init__(self, description):
         super().__init__(description)
-        self.filter_iq = {}
-        self.filter_phase = {}
-        switchloc = getattr(self, 'Switchboard', None) or getattr(self, 'switchboard', None) or self
-        self.switch = getattr(switchloc, 'axis_switch_0', None) or getattr(switchloc, 'axis_switch', None)
-
-        if not hasattr(self, 'axis2mm'):
-            self.axis2mm = self.axis2mm_0
-
-        # NODDR overlays have no PL DDR4: capture buffers become plain CMA in
-        # PS DDR, reached over HP0. The engineering capture taps and the ADC
-        # capture slices are absent from those builds too.
-        self._noddr = getattr(self, 'ddr4_0', None) is None
-        if self._noddr:
-            getLogger(__name__).info('No ddr4_0 in this overlay: capture '
-                                     'buffers will be PS-DDR CMA')
+        self.switch = self.switchboard.axis_switch_0
+        # Keyed by tap name and by index, as they always have been.
+        self.filter_iq = {0: self.filter_iq_0, 1: self.filter_iq_1,
+                          'rawiq': self.filter_iq_0, 'ddciq': self.filter_iq_1}
+        self.filter_phase = {0: self.filter_phase_0,
+                             'filtphase': self.filter_phase_0}
 
         # The self-managed PL DDR4 window pool, built on first use if zocl
         # ignores the bank index and target= allocation lands in PS CMA.
         self._pl_ddr_pool = None
         self._zocl_bank_warned = False
 
-        self._fetch_filter_blocks()
-
     @staticmethod
     def checkhierarchy(description):
         found = check_description_for(description, ('xilinx.com:axis_switch', 'mazinlab:mkidgen3:filter_iq',
                                                     'xilinx.com:module_ref:axis2mm'))
         return description['fullpath'] == 'capture' and bool(len(found['xilinx.com:module_ref:axis2mm']))
-
-    def _fetch_filter_blocks(self):
-        i = 0
-        while True:
-            try:
-                self.filter_iq[i] = getattr(self, f'filter_iq_{i}')
-                i += 1
-            except AttributeError:
-                break
-        if not i:
-            getLogger(__name__).warning(f'Capture does not support iq capture')
-        else:
-            getLogger(__name__).debug(f'Found {i} iq capture taps')
-
-        for n, i in self.IQ_MAP.items():
-            self.filter_iq[n] = self.filter_iq.get(i, None)
-
-        i = 0
-        while True:
-            try:
-                self.filter_phase[i] = getattr(self, f'filter_phase_{i}')
-                i += 1
-            except AttributeError:
-                break
-        if not i:
-            getLogger(__name__).warning(f'Capture does not support phase capture')
-        else:
-            getLogger(__name__).debug(f'Found {i} phase capture taps')
-
-        for n, i in self.PHASE_MAP.items():
-            self.filter_phase[n] = self.filter_phase.get(i, None)
-
-        base = pbase = 1
-        iqs = list(self.IQ_MAP.items())
-        iqs.sort(key=lambda x: x[1])
-        for k, v in iqs:
-            if self.filter_iq.get(k, None):
-                self.SOURCE_MAP[k] = v + base
-                pbase = v + base
-
-        ph = list(self.PHASE_MAP.items())
-        ph.sort(key=lambda x: x[1])
-        for k, v in ph:
-            self.SOURCE_MAP[k] = v + pbase + 1
-
-    @property
-    def noddr(self):
-        """True if this overlay has no PL DDR4 (capture goes to PS DDR)."""
-        return self._noddr
 
     def _pl_window(self):
         """(base, size) of the PL DDR4 window the capture master decodes."""
@@ -386,57 +328,43 @@ class CaptureHierarchy(DefaultHierarchy):
     def _allocate(self, shape, dtype, cacheable=False):
         """Allocate a capture buffer axis2mm can actually write into.
 
-        With PL DDR4 present the buffer must land inside the DDR4 window --
-        it is the only thing the capture master decodes (bead dqyi: writes
-        anywhere else DECERR, and a cleared error plus a completion flag
-        then looks exactly like a successful capture full of zeros). pynq is
-        asked first; if zocl honors the bank index the result verifies and
-        is used, and if the BO comes back with a PS-CMA address the
-        self-managed window pool takes over. Without PL DDR4 the buffer is
-        plain CMA in PS DDR and must land inside one of the two HP0
-        windows. Either way an unverifiable destination raises rather than
-        arming a DMA that fails with no visible symptom.
+        The buffer must land inside the PL DDR4 window -- it is the only
+        thing the capture master decodes (bead dqyi: writes anywhere else
+        DECERR, and a cleared error plus a completion flag then looks
+        exactly like a successful capture full of zeros). pynq is asked
+        first; if zocl honors the bank index the result verifies and is
+        used, and if the BO comes back with a PS-CMA address the
+        self-managed window pool takes over.
         """
         target = getattr(self, 'ddr4_0', None)
-        if target is not None:
-            base, size = self._pl_window()
-            buf = allocate(shape, dtype=dtype, target=target,
-                           cacheable=cacheable)
-            addr = int(buf.device_address)
-            if base <= addr and addr + buf.nbytes <= base + size:
-                return buf
-            buf.freebuffer()
-            if not self._zocl_bank_warned:
-                self._zocl_bank_warned = True
-                getLogger(__name__).warning(
-                    f'zocl ignored the PL DDR4 bank: target='
-                    f'{type(target).__name__} idx={getattr(target, "idx", None)} '
-                    f'asked for [{base:#x}, {base + size:#x}) and the BO landed '
-                    f'at {addr:#x} (PS CMA). Using the self-managed window '
-                    'pool for every capture buffer this session.')
-            if self._pl_ddr_pool is None:
-                self._pl_ddr_pool = _PLDDRPool(base, size)
-            return self._pl_ddr_pool.allocate(shape, dtype)
-        buf = allocate(shape, dtype=dtype, cacheable=cacheable)
+        base, size = self._pl_window()
+        buf = allocate(shape, dtype=dtype, target=target,
+                       cacheable=cacheable)
         addr = int(buf.device_address)
-        if not hp0_reachable(addr, buf.nbytes):
-            buf.freebuffer()
-            raise RuntimeError(
-                f'CMA buffer at {addr:#x} (+{buf.nbytes} B) is outside the HP0 '
-                f'windows {[(hex(a), hex(b)) for a, b in HP0_WINDOWS]}; arming '
-                'axis2mm with it would DECERR with no visible symptom')
-        return buf
+        if base <= addr and addr + buf.nbytes <= base + size:
+            return buf
+        buf.freebuffer()
+        if not self._zocl_bank_warned:
+            self._zocl_bank_warned = True
+            getLogger(__name__).warning(
+                f'zocl ignored the PL DDR4 bank: target='
+                f'{type(target).__name__} idx={getattr(target, "idx", None)} '
+                f'asked for [{base:#x}, {base + size:#x}) and the BO landed '
+                f'at {addr:#x} (PS CMA). Using the self-managed window '
+                'pool for every capture buffer this session.')
+        if self._pl_ddr_pool is None:
+            self._pl_ddr_pool = _PLDDRPool(base, size)
+        return self._pl_ddr_pool.allocate(shape, dtype)
 
     def _check_arm(self, addr, nbytes, buffer_nbytes=None):
         """Refuse to arm axis2mm for an interval it cannot serve.
 
         Checked against what the length register will actually hold, not what
-        the caller asked for. Only NODDR overlays reach memory through HP0;
-        with PL DDR4 present the buffer must live inside the DDR4 window,
-        which is the only range the capture master decodes.
+        the caller asked for. The interval must live inside the PL DDR4
+        window, which is the only range the capture master decodes.
         """
-        why = arm_fault(addr, nbytes, buffer_nbytes, hp0=self._noddr)
-        if why is None and not self._noddr:
+        why = arm_fault(addr, nbytes, buffer_nbytes)
+        if why is None:
             base, size = self._pl_window()
             a, nb = int(addr), int(nbytes)
             if not (base <= a and a + nb <= base + size):
@@ -505,7 +433,7 @@ class CaptureHierarchy(DefaultHierarchy):
         # them all before the first one starts rather than discovering the bad
         # one mid-loop with the DMA already running.
         for j, b in enumerate(buffers):
-            why = arm_fault(b.device_address, n, b.nbytes, hp0=self._noddr)
+            why = arm_fault(b.device_address, n, b.nbytes)
             if why is not None:
                 raise RuntimeError(f'looping_capture buffer {j}: {why}')
 
@@ -611,7 +539,8 @@ class CaptureHierarchy(DefaultHierarchy):
         Args:
             n: the number of samples to capture, will be truncated to the nearest capturable amount.
             tap: an iq, phase, or adc capture tap location. 'adc' or see IQ_MAP and PHASE_MAP keys. Raises value error
-            if invalid.
+            if invalid. A phase tap returns the raw paired TH2/D2 buffer of capture_phase_pairs, where n
+            counts half frames (see there).
             groups: Which sample groups to capture (only relevant for iq and phase)
             wait: wait for the capture to complete. If not waiting it is necessary to call axis2mm.errors()
             to check for any capture errors. If there are errors axis2mm.clear_errors() will be called.
@@ -628,7 +557,7 @@ class CaptureHierarchy(DefaultHierarchy):
         if tap in self.IQ_MAP:
             buf = self.capture_iq(n, tap_location=tap, duration=False, groups=groups, wait=wait)
         elif tap in self.PHASE_MAP:
-            buf = self.capture_phase(n, tap_location=tap, duration=False, groups=groups, wait=wait)
+            buf = self.capture_phase_pairs(n, tap_location=tap, duration=False, groups=groups, wait=wait)
         elif tap == 'adc':
             buf = self.capture_adc(n, complex=False, duration=False, wait=wait)
         else:
@@ -659,9 +588,8 @@ class CaptureHierarchy(DefaultHierarchy):
 
         if self.filter_iq.get(tap_location, None) is None:
             raise CaptureNotSupported(
-                f'no IQ capture tap {tap_location!r} in this overlay '
-                f'(NODDR builds carry no filter_iq); available: '
-                f'{sorted(str(k) for k, v in self.filter_iq.items() if v is not None)}')
+                f'no IQ capture tap {tap_location!r}; available: '
+                f'{sorted(self.IQ_MAP)}')
 
         if groups is not None:
             self.filter_iq[tap_location].keep = groups
@@ -977,12 +905,6 @@ class CaptureHierarchy(DefaultHierarchy):
         required with memory sizes (i.e. will use 5x standard memory in PS DDR).
 
         """
-        if self._noddr:
-            raise CaptureNotSupported(
-                'no ADC capture in this overlay: the NODDR build drops the ADC '
-                'capture slices along with PL DDR4. Load a full bitstream to '
-                'capture raw ADC.')
-
         if complex and not wait:
             raise RuntimeError('Complex return not supported with immediate return.')
 
@@ -1053,64 +975,6 @@ class CaptureHierarchy(DefaultHierarchy):
             # self.axis2mm.abort()
             # e.clear()
 
-    def capture_phase(self, n, groups='all', duration=False, tap_location='filtphase', wait:(bool,dict)=True):
-        """
-        samples are captured in multiples of 16 will be clipped ad necessary
-        groups is 0-127 or all, None will leave the filter unchanged
-
-        wait is args to selt.wait
-        """
-        if self.filter_phase.get(tap_location, None) is None:
-            raise CaptureNotSupported(
-                f'no phase capture tap {tap_location!r} in this overlay '
-                f'(NODDR builds carry no filter_phase); available: '
-                f'{sorted(str(k) for k, v in self.filter_phase.items() if v is not None)}')
-
-        if duration:
-            # n samples = t[ms] * 1e6[samples/sec]
-            n = int(np.floor(n * 1e-3 * 1e6))
-
-        if n <= 0:
-            raise ValueError('Must request at least 1 sample')
-
-        if groups is not None:
-            self.filter_phase[tap_location].keep = groups
-        n_groups = len(self.filter_phase[tap_location].keep)
-
-        # each group is 16 phases (32 bytes)
-        capture_bytes = n * 2 * n_groups * 16
-
-        try:
-            buffer = self._allocate((n, n_groups * 16), 'i2',
-                                    cacheable=self.USE_CACHEABLE_BUFFERS if wait else False)
-        except RuntimeError:
-            getLogger(__name__).warning(f'Insufficient space for requested samples.')
-            raise RuntimeError('Insufficient free space')
-        addr = buffer.device_address
-
-        # NB this ignores the final bit from a non-128 multiple
-        datavolume_mb = capture_bytes / 1024 ** 2
-        datarate_mbps = 32 * 512 / 4 * n_groups / 128  # phases arrive 4@512 so the filter outputs every 4 clocks
-        captime = datavolume_mb / datarate_mbps
-
-        msg = (f"Capturing ~{datavolume_mb:.2f} MB of data @ {datarate_mbps:.1f} MBps. "
-               f"ETA {datavolume_mb / datarate_mbps * 1000:.0f} ms")
-        getLogger(__name__).debug(msg)
-
-        self._capture(tap_location, capture_bytes, addr)
-
-        if wait:
-            if isinstance(wait, bool):
-                wait = {}
-            if 'duration' not in wait:
-                wait['duration'] = captime
-            self.wait(**wait)
-            self._raise_capture_errors('phase capture', buffer)
-
-        buffer.invalidate()
-
-        return buffer
-
     def capture_phase_pairs(self, n, groups='all', duration=False, tap_location='filtphase',
                             wait: (bool, dict) = True, decode=False):
         """Capture the paired TH2/D2 phase tap (filter_phase 0.6).
@@ -1143,9 +1007,8 @@ class CaptureHierarchy(DefaultHierarchy):
         """
         if self.filter_phase.get(tap_location, None) is None:
             raise CaptureNotSupported(
-                f'no phase capture tap {tap_location!r} in this overlay '
-                f'(NODDR builds carry no filter_phase); available: '
-                f'{sorted(str(k) for k, v in self.filter_phase.items() if v is not None)}')
+                f'no phase capture tap {tap_location!r}; available: '
+                f'{sorted(self.PHASE_MAP)}')
         if decode and not wait:
             raise ValueError('decode=True needs a waited capture')
 
@@ -1214,17 +1077,6 @@ class CaptureHierarchy(DefaultHierarchy):
         riq = riq[..., 0] + riq[..., 1] * 1j
         iq = iq[..., 0] + iq[..., 1] * 1j
         return riq, iq
-
-    def cap_cordic_compare(self, n_points=1024):
-        """A helper function to capture data just after the ddc and after matched filters"""
-        x = self.capture_iq(n_points, 'all', tap_location='ddciq')
-        riq = np.array(x)
-        del x
-        x = self.capture_phase(n_points, 'all', tap_location='filtphase')
-        phase = np.array(x)
-        del x
-        riq = riq[..., 0] + riq[..., 1] * 1j
-        return riq, phase
 
 
 class _AXIS2MM:

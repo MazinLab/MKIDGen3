@@ -276,3 +276,136 @@ def test_capture_phase_pairs_decode_needs_a_waited_capture(rig):
     with pytest.raises(ValueError, match='waited'):
         capture.capture_phase_pairs(4, groups=[0, 1], wait=False, decode=True)
     assert fakes.axis2mm.starts == []
+
+
+# --- construction, routing and the PL DDR4 window ----------------------------
+
+def test_taps_and_switch_inputs(rig):
+    capture, fakes = rig
+    assert capture.SOURCE_MAP == dict(adc=0, rawiq=1, ddciq=2, filtphase=3,
+                                      iqsweep=4)
+    assert capture.switch is fakes.switch
+    assert capture.filter_iq['rawiq'] is capture.filter_iq[0] is fakes.filter_iq_0
+    assert capture.filter_iq['ddciq'] is capture.filter_iq[1] is fakes.filter_iq_1
+    assert capture.filter_phase['filtphase'] is fakes.filter_phase_0
+    assert capture.axis2mm is fakes.axis2mm
+    assert not hasattr(capture, 'noddr')
+
+
+@pytest.mark.parametrize(('tap', 'route', 'unit'),
+                         (('rawiq', 1, 32), ('ddciq', 2, 32)))
+def test_capture_iq_routes_and_sizes(rig, tap, route, unit):
+    capture, fakes = rig
+    buffer = capture.capture_iq(10, groups=[0, 1, 2, 3], tap_location=tap)
+    assert buffer.shape == (10, 32, 2) and buffer.dtype == np.int16
+    assert fakes.switch.routes == [route]
+    assert fakes.axis2mm.starts == [(0x5_0000_0000, 10 * 4 * unit)]
+    assert buffer.freed == 0
+
+
+def test_capture_iq_all_groups(rig):
+    capture, fakes = rig
+    buffer = capture.capture_iq(4, groups='all', tap_location='ddciq')
+    assert buffer.shape == (4, 2048, 2)
+    assert fakes.axis2mm.starts[-1][1] == 4 * 256 * 32
+
+
+def test_capture_adc(rig):
+    capture, fakes = rig
+    buffer = capture.capture_adc(1015, complex=False)
+    assert buffer.shape == (1008, 2)             # clipped to a multiple of 8
+    assert fakes.switch.routes == [0]
+    assert fakes.axis2mm.starts == [(0x5_0000_0000, 4032)]
+    fakes.axis2mm.reg0 = 0
+    samples = capture.capture_adc(64, complex=True)
+    assert samples.dtype == np.complex64 and samples.shape == (64,)
+
+
+def test_unknown_taps_raise_capture_not_supported(rig, board):
+    capture, fakes = rig
+    not_supported = board.module('mkidgen3.drivers.capture').CaptureNotSupported
+    with pytest.raises(not_supported, match='ddciq'):
+        capture.capture_iq(8, tap_location='debugiq')
+    with pytest.raises(not_supported, match='filtphase'):
+        capture.capture_phase_pairs(8, tap_location='debugphase')
+    assert fakes.axis2mm.starts == []
+
+
+def test_generic_capture_dispatches_each_tap(rig):
+    capture, fakes = rig
+    assert capture.capture(64, 'adc').shape == (64, 2)
+    fakes.axis2mm.reg0 = 0
+    assert capture.capture(4, 'ddciq', groups=[0, 1]).shape == (4, 16, 2)
+    fakes.axis2mm.reg0 = 0
+    # a phase tap is the raw paired TH2/D2 buffer
+    assert capture.capture(4, 'filtphase', groups=[0, 1]).shape == (4, 8, 4)
+    with pytest.raises(ValueError, match='not a valid capture location'):
+        capture.capture(4, 'photons')
+    assert fakes.switch.routes == [0, 2, 3]
+
+
+def test_route_is_committed_only_when_it_changes(rig):
+    capture, fakes = rig
+    for _ in range(3):
+        fakes.axis2mm.reg0 = 0
+        capture.capture_iq(2, groups=[0, 1], tap_location='ddciq')
+    assert fakes.switch.routes == [2]
+
+
+def test_a_buffer_outside_the_pl_ddr_window_is_never_armed(rig):
+    capture, fakes = rig
+    with pytest.raises(RuntimeError, match='outside the PL DDR4 window'):
+        capture._check_arm(0x4000_0000, 4096, 4096)
+    with pytest.raises(RuntimeError, match='outside the PL DDR4 window'):
+        capture._check_arm(0x5_FFFF_F000, 8192, 8192)   # runs off the end
+    with pytest.raises(RuntimeError, match='not a whole number'):
+        capture._check_arm(0x5_0000_0000, 100, 4096)
+    capture._check_arm(0x5_0000_0000, 4096, 4096)
+
+
+def test_allocation_falls_back_to_the_window_pool(board, monkeypatch):
+    # zocl handing back a PS CMA address for a PL DDR request: the driver
+    # must carve the buffer from the window itself rather than arm it.
+    module = board.module('mkidgen3.drivers.capture')
+    pooled = []
+
+    class Pool:
+        def __init__(self, base, size):
+            self.base, self.size = base, size
+
+        def allocate(self, shape, dtype):
+            buf = np.zeros(shape, dtype).view(board.pynq.buffer.PynqBuffer)
+            buf.device_address = self.base
+            pooled.append(buf)
+            return buf
+
+    monkeypatch.setattr(module, '_PLDDRPool', Pool)
+    from types import SimpleNamespace
+    ps_cma = SimpleNamespace(base_address=0x7000_0000, size=1 << 32)
+    capture, fakes = make_capture(board, monkeypatch, ddr4_0=ps_cma)
+    monkeypatch.setattr(capture, '_pl_window', lambda: (0x5_0000_0000, 1 << 32))
+    buffer = capture._allocate((16, 2), 'i2')
+    assert buffer is pooled[0] and buffer.device_address == 0x5_0000_0000
+    assert board.pynq.allocations[-1].freed == 1       # the PS CMA one
+    assert capture._pl_ddr_pool.base == 0x5_0000_0000
+    capture._allocate((16, 2), 'i2')
+    assert len(pooled) == 2
+
+
+def test_pl_ddr_pool_spans(board):
+    module = board.module('mkidgen3.drivers.capture')
+    pool = module._PLDDRPool(0x5_0000_0000, 3 * 4096)
+    pool._bytes = lambda: np.zeros(3 * 4096, np.uint8)
+    a = pool.allocate((4096,), 'u1')
+    b = pool.allocate((100,), 'u1')
+    assert (a.device_address, b.device_address) == (0x5_0000_0000,
+                                                    0x5_0000_1000)
+    a.freebuffer()
+    c = pool.allocate((10,), 'u1')
+    assert c.device_address == 0x5_0000_0000           # first fit reuses it
+    d = pool.allocate((4096,), 'u1')               # held: a dropped span frees
+    assert d.device_address == 0x5_0000_2000
+    with pytest.raises(RuntimeError, match='exhausted'):
+        pool.allocate((1,), 'u1')
+    del b, c, d
+    assert pool._spans == {}

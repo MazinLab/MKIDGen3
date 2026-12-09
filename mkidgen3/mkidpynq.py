@@ -4,28 +4,10 @@ from logging import getLogger
 
 import numpy as np
 
+# The PL DDR4 window the capture master (axis2mm) writes into: capture/ddr4_0
+# in the HWH. Used as the fallback when the overlay does not report it.
 MAX_CAP_RAM_BYTES = 2**32
 PL_DDR4_ADDR = 0x500000000
-
-# The two PS-DDR windows the PL sees through HP0 on NODDR builds, where
-# axis2mm's M_AXI joins the trigger's HP0 interconnect and capture results
-# land in PS DDR instead of PL DDR4. Half-open (start, end).
-HP0_WINDOWS = ((0x0000_0000, 0x8000_0000),
-               (0x0008_0000_0000, 0x0009_0000_0000))
-
-
-def hp0_reachable(addr, nbytes=1):
-    """True if [addr, addr+nbytes) lies inside one HP0 window.
-
-    An address in neither window DECERRs, and the daemon sees nothing at all
-    -- no error, no data -- so check before arming a DMA. A buffer may not
-    straddle the gap between the windows.
-    """
-    a = int(addr)
-    n = max(1, int(nbytes))
-    if a < 0:
-        return False
-    return any(lo <= a and a + n <= hi for lo, hi in HP0_WINDOWS)
 
 
 # axis2mm moves whole 64-byte beats; its length register is in bytes while
@@ -48,17 +30,15 @@ def flush_transfer(n):
     return nbytes // 8, nbytes
 
 
-def arm_fault(addr, nbytes, buffer_nbytes=None, hp0=True):
+def arm_fault(addr, nbytes, buffer_nbytes=None):
     """Why axis2mm must not be armed for [addr, addr+nbytes), or None if it may.
 
     Checks the interval the DMA is actually programmed with rather than the
-    one that was asked for: it must be whole beats, it must fit inside the
-    buffer backing it, and on an HP0 path it must fit inside a single window.
-    Returns a reason string so the caller can raise, and stays pure so it is
-    testable off-board.
-
-    Pass hp0=False for PL DDR4 targets, which do not reach memory through HP0
-    and whose addresses lie outside both windows by construction.
+    one that was asked for: it must be whole beats and it must fit inside the
+    buffer backing it. Whether it lies inside the PL DDR4 window is the
+    capture hierarchy's check, which knows the window. Returns a reason
+    string so the caller can raise, and stays pure so it is testable
+    off-board.
     """
     addr = int(addr)
     nbytes = int(nbytes)
@@ -70,10 +50,6 @@ def arm_fault(addr, nbytes, buffer_nbytes=None, hp0=True):
     if buffer_nbytes is not None and nbytes > int(buffer_nbytes):
         return (f'transfer of {nbytes} B at {addr:#x} overruns the '
                 f'{int(buffer_nbytes)} B buffer behind it')
-    if hp0 and not hp0_reachable(addr, nbytes):
-        return (f'{nbytes} B at {addr:#x} is outside the HP0 windows '
-                f'{[(hex(a), hex(b)) for a, b in HP0_WINDOWS]}; arming axis2mm '
-                'with it would DECERR with no visible symptom')
     return None
 
 

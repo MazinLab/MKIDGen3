@@ -1,43 +1,13 @@
-"""HP0 reachability for CMA capture buffers on NODDR overlays.
+"""What axis2mm may be armed with, and when its buffer may be freed.
 
-On a NODDR build axis2mm writes into PS DDR through HP0, and an address
-outside the two HP0 windows DECERRs with no symptom the daemon can see. The
-check is pure arithmetic and lives in mkidgen3.mkidpynq; the allocation path
-that uses it needs pynq and is board-verified by tools/sweepacc_bringup.py.
+The checks are pure arithmetic and live in mkidgen3.mkidpynq; the capture
+hierarchy adds the PL DDR4 window check on top (tests/test_capture_driver.py
+runs that against register models).
 """
 import pytest
 
-from mkidgen3.mkidpynq import (HP0_WINDOWS, CAPTURE_BEAT_BYTES, hp0_reachable,
-                               flush_transfer, arm_fault, axis2mm_quiesced,
-                               AXIS2MM_QUIESCENT_BITS)
-
-
-def test_windows():
-    assert HP0_WINDOWS == ((0x0, 0x8000_0000),
-                           (0x8_0000_0000, 0x9_0000_0000))
-
-
-def test_low_window():
-    assert hp0_reachable(0x0, 1)
-    assert hp0_reachable(0x7FFF_0000, 0x10000)
-    assert not hp0_reachable(0x7FFF_0000, 0x10001)   # runs off the end
-    assert not hp0_reachable(0x8000_0000, 1)
-
-
-def test_high_window():
-    assert hp0_reachable(0x8_0000_0000, 1)
-    assert hp0_reachable(0x8_FFFF_FFFF, 1)
-    assert not hp0_reachable(0x9_0000_0000, 1)
-
-
-def test_the_old_pl_ddr4_window_is_unreachable():
-    # 0x5_0000_0000 is where PL DDR4 used to live; writes there DECERR now.
-    assert not hp0_reachable(0x5_0000_0000, 4096)
-
-
-def test_a_buffer_may_not_straddle_the_gap():
-    assert not hp0_reachable(0x7FFF_FF00, 0x1_0000)
-    assert not hp0_reachable(-1, 1)
+from mkidgen3.mkidpynq import (CAPTURE_BEAT_BYTES, flush_transfer, arm_fault,
+                               axis2mm_quiesced, AXIS2MM_QUIESCENT_BITS)
 
 
 # --- what axis2mm is actually programmed with -------------------------------
@@ -45,8 +15,7 @@ def test_a_buffer_may_not_straddle_the_gap():
 # The length register is in bytes and the buffer is a typed array. flush() got
 # that wrong for as long as it has existed: it allocated n u64 words and armed
 # the DMA for 64*n bytes, so seven eighths of the transfer ran off the end of
-# the buffer -- and once the buffer is CMA in PS DDR, off the end can be off
-# the window, which is the DECERR this module exists to prevent.
+# the buffer.
 
 
 def test_flush_transfer_covers_the_whole_programmed_length():
@@ -66,24 +35,15 @@ def test_flush_transfer_rejects_a_nonpositive_beat_count():
 
 
 def test_arm_fault_passes_a_sound_transfer():
-    assert arm_fault(0x1000, 4096, 4096) is None
-    assert arm_fault(0x1000, 4096, 1 << 20) is None
-    # PL DDR4 is outside both HP0 windows and does not go through HP0.
-    assert arm_fault(0x5_0000_0000, 4096, 4096, hp0=False) is None
+    assert arm_fault(0x5_0000_0000, 4096, 4096) is None
+    assert arm_fault(0x5_0000_0000, 4096, 1 << 20) is None
+    assert arm_fault(0x5_0000_0000, 4096) is None      # buffer size unknown
 
 
 def test_arm_fault_catches_a_transfer_larger_than_its_buffer():
-    why = arm_fault(0x1000, 64 * 37, 8 * 37)   # the historical flush bug
+    why = arm_fault(0x5_0000_0000, 64 * 37, 8 * 37)    # the historical flush bug
     assert why is not None and 'overruns' in why
-    # and it catches it even where the address itself is reachable
-    assert arm_fault(0x1000, 128, 64, hp0=True) is not None
-
-
-def test_arm_fault_catches_an_unreachable_interval():
-    why = arm_fault(0x5_0000_0000, 4096, 4096)
-    assert why is not None and 'DECERR' in why
-    # a buffer that starts inside the low window but runs out of it
-    assert arm_fault(0x7FFF_FF00, 4096, 4096) is not None
+    assert arm_fault(0x5_0000_0000, 128, 64) is not None
 
 
 def test_arm_fault_rejects_partial_beats_and_empty_transfers():
