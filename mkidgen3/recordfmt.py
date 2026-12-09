@@ -49,6 +49,34 @@ def decode_record_version(word):
                 beat_bits=(w >> 12) & 0xf)
 
 
+# Postage stamp geometry of the builds from before the RecordVersion CSR
+# reported it: 8 samples ahead of the flagged visit, 128 samples in a stamp.
+LEGACY_POSTAGE_LEADIN = 8
+LEGACY_POSTAGE_LENGTH = 128
+
+
+def decode_postage_geometry(word):
+    """{leadin, length} of a postage stamp from the RecordVersion CSR word.
+
+    ``leadin`` is the number of samples in the stamp ahead of the visit on
+    which the trigger flagged the event (bits [23:16]) and ``length`` the
+    number of samples in a stamp (bits [31:24]). Builds from before these
+    fields read 0 in both, and had 8 and 128.
+
+    The flag is not the pulse. It comes later than the pulse edge reaches the
+    stamp, by about 11 visits with the unity matched filter bank and up to
+    about 40 with a filter that peaks late, so the edge sits at about
+    ``leadin`` - 11 or earlier. With the old lead in of 8 that is before the
+    stamp starts: those stamps do not contain the pulse that fired them.
+    """
+    w = int(word)
+    leadin = (w >> 16) & 0xff
+    length = (w >> 24) & 0xff
+    if leadin == 0 and length == 0:
+        return dict(leadin=LEGACY_POSTAGE_LEADIN, length=LEGACY_POSTAGE_LENGTH)
+    return dict(leadin=leadin, length=length)
+
+
 def check_version(version):
     """Vet a record version for DECODING (unpack, dtype, time base)."""
     v = int(version)

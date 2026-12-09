@@ -10,7 +10,8 @@ import pytest
 from mkidgen3.recordfmt import (RECORD_VERSION_OFFSET, DEFAULT_RECORD_VERSION,
                                 SUPPORTED_RECORD_VERSIONS,
                                 DECODABLE_RECORD_VERSIONS, LIVE_RECORD_VERSION,
-                                STAGE2_RECORD_VERSION, decode_record_version,
+                                STAGE2_RECORD_VERSION, decode_postage_geometry,
+                                decode_record_version,
                                 check_version, check_live_version,
                                 cycle_ns, holdoff_cycle_us,
                                 trigger_lane, record_info,
@@ -281,3 +282,12 @@ def test_unity_coefficient_sets():
     d2 = unity_coefficient_sets(7, 3, n_taps=15)
     assert d2.shape == (N_RES, 15)
     assert (d2[:7, 0] == 2047).all() and (d2[:, 1:] == 0).all()
+
+
+def test_postage_geometry_from_the_record_version_word():
+    # builds before the fields existed read 0 there, and had 8 and 128
+    assert decode_postage_geometry(0x0000A203) == dict(leadin=8, length=128)
+    # rev1209 and later: leadin [23:16], length [31:24]
+    assert decode_postage_geometry(0x8040A203) == dict(leadin=64, length=128)
+    # the version fields are untouched by the new bits
+    assert decode_record_version(0x8040A203) == STAGE2_RECORD_VERSION

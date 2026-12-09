@@ -95,6 +95,7 @@ except Exception:  # pragma: no cover - allows import (and unpacker tests) off-b
     _PYNQ = False
 
 from mkidgen3.recordfmt import (LIVE_RECORD_VERSION, RECORD_VERSION_OFFSET,
+                                decode_postage_geometry,
                                 STAGE2_RECORD_VERSION, TRIGGER_LANES,
                                 check_version, cycle_ns,
                                 decode_record_version, holdoff_cycle_us,
@@ -116,7 +117,9 @@ SENTINEL_U64 = np.uint64(0xffff_ffff_ffff_ffff)
 # imag[31:16]), 128 samples per stamp at the 2 us visit rate (a 256 us
 # window). One stamp = exactly one 512-byte DMA burst.
 #
-# POSTAGE_PRETRIGGER is counted from the trigger's decision, not from the
+# POSTAGE_PRETRIGGER is the lead in of builds before rev1209, which made it 64
+# and readable (TriggerSubsystemV2.postage_geometry). It is counted from the
+# trigger's decision, not from the
 # pulse: a stamp starts 8 visits before the visit on which the trigger
 # flagged the channel, and it flags when the event is finalized, one visit
 # after the peak of the matched filter output. That is later than the pulse
@@ -621,6 +624,17 @@ class TriggerSubsystemV2(DefaultIP):
         self._record_version_info = info
         return info
 
+    @property
+    def postage_geometry(self):
+        """{leadin, length} of this build's postage stamps, read from the CSR.
+
+        ``leadin`` samples of a stamp come before the visit on which the
+        trigger flagged the event. 64 from the rev1209 build on, 8 before it
+        (see recordfmt.decode_postage_geometry, and POSTAGE_PRETRIGGER for
+        why 8 left the pulse out of its own stamp).
+        """
+        return decode_postage_geometry(self.read(RECORD_VERSION_OFFSET))
+
     def set_record_version(self, version):
         """Declare the record version without touching the bus.
 
@@ -1030,12 +1044,14 @@ class TriggerSubsystemV2(DefaultIP):
         rate (a 256 us window), captured whenever that channel's trigger
         fires. Returns a complex64 array of shape (n_captured, 128).
 
-        The stamp starts POSTAGE_PRETRIGGER (8) visits before the visit on
-        which the trigger flagged the channel. The trigger flags later than
-        the pulse edge appears in the IQ stream, by about 11 visits with the
-        unity bank and more with a longer matched filter, so the stamp
-        starts a few visits AFTER the edge that fired it and does not
-        contain that edge (see the note at POSTAGE_PRETRIGGER).
+        The stamp starts ``postage_geometry['leadin']`` visits before the
+        visit on which the trigger flagged the channel: 64 from the rev1209
+        build on, 8 before it. The trigger flags later than the pulse edge
+        appears in the IQ stream, by about 11 visits with the unity bank and
+        more with a longer matched filter. With a lead in of 64 the edge is
+        between about sample 24 and sample 53. With 8 the stamp starts a few
+        visits AFTER the edge that fired it and does not contain that edge
+        (see the note at POSTAGE_PRETRIGGER).
 
         bins: a channel number or a sequence of them, at most 4 per lane
         (lane = bin % 2). GATEWARE
