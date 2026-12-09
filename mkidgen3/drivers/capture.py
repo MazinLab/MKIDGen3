@@ -127,7 +127,8 @@ class _PLDDRPool:
 class FilterIQ(DefaultIP):
     """
     """
-    bindto = ['mazinlab:mkidgen3:filter_iq:0.3']
+    # The RTL block and the HLS block it replaced have the same register map.
+    bindto = ['xilinx.com:module_ref:cap_filter_iq:1.0', 'mazinlab:mkidgen3:filter_iq:0.3']
     ADDR_KEEP = 0x10  # 8 words
     ADDR_LASTGRP = 0x34  # 8 bits
 
@@ -196,7 +197,8 @@ class FilterIQ(DefaultIP):
 
 
 class FilterPhase(DefaultIP):
-    bindto = ['mazinlab:mkidgen3:filter_phase:0.6']
+    # The RTL block and the HLS block it replaced have the same register map.
+    bindto = ['xilinx.com:module_ref:cap_filter_phase:1.0', 'mazinlab:mkidgen3:filter_phase:0.6']
     ADDR_KEEP = 0x10  # 4 words
     ADDR_LASTGRP = 0x24  # 7 bits
 

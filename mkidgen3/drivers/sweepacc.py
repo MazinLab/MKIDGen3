@@ -14,6 +14,10 @@ first-sample flag, and accumulate on top of the previous sweep point's sums.
 With 1 all 2048 channels are exact (xsim on the packaged sources, 2026-12-08).
 The C++ is correct, so the fix would need an HLS re-export; until then every
 path that starts the core goes through clamp_discard_frames.
+
+The RTL block sweep_acc (module reference, gateware builds from the capture
+RTL build on) counts every beat after the frame it aligns to, so 0 is exact
+there and all channels cover the same frames. The clamp is kept for both.
 """
 import numpy as np
 
@@ -59,7 +63,10 @@ def clamp_discard_frames(discard_frames):
 
 
 class IQSweepAccumulator(DefaultIP):
-    bindto = ['mazinlab:mkidgen3:iq_sweep_acc:0.2']
+    # sweep_acc is the RTL block with the same register map. It has no need of
+    # the discard_frames clamp, which stays because the same driver also runs
+    # builds with the HLS block.
+    bindto = ['xilinx.com:module_ref:sweep_acc:1.0', 'mazinlab:mkidgen3:iq_sweep_acc:0.2']
 
     ADDR_CTRL = 0x00           # HLS ap_ctrl_hs: start/done/idle/ready
     ADDR_N_FRAMES = 0x10

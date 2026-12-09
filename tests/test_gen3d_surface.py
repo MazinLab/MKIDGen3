@@ -166,6 +166,7 @@ def test_iq_transform_sweep_accumulator_fft_gain(board):
     assert hasattr(sweepacc.IQSweepAccumulator, 'start_point')
     assert sweepacc.IQSweepAccumulator.MAX_FRAMES == 2 ** 20
     assert sweepacc.IQSweepAccumulator.bindto == [
+        'xilinx.com:module_ref:sweep_acc:1.0',
         'mazinlab:mkidgen3:iq_sweep_acc:0.2']
 
     gain = board.module('mkidgen3.drivers.fftgain').FFTGainControl

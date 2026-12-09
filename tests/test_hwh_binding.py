@@ -123,19 +123,25 @@ EXPECTED_HIERARCHY_DRIVERS = {
     'rfdc': 'RFDCHierarchy',
 }
 
-EITHER_BIN_TO_RES = {'xilinx.com:module_ref:bin2res:1.0',
-                     'mazinlab:mkidgen3:bin_to_res:1.36'}
+# Blocks that exist as an HLS core in the older supported builds and as an RTL
+# module in the newer ones: the driver names both and a design holds one.
+HLS_OR_RTL = [
+    {'xilinx.com:module_ref:bin2res:1.0', 'mazinlab:mkidgen3:bin_to_res:1.36'},
+    {'xilinx.com:module_ref:cap_filter_iq:1.0', 'mazinlab:mkidgen3:filter_iq:0.3'},
+    {'xilinx.com:module_ref:cap_filter_phase:1.0', 'mazinlab:mkidgen3:filter_phase:0.6'},
+    {'xilinx.com:module_ref:sweep_acc:1.0', 'mazinlab:mkidgen3:iq_sweep_acc:0.2'},
+]
 
 
 def test_every_bindto_vlnv_is_a_cell_of_the_design(board, design):
     # Exact string comparison, as pynq does it: 'axis2mm: 1.0' with a stray
     # space, or 'MazinLab' against 'mazinlab', binds nothing.
-    stale = sorted(set(board.pynq.ip_drivers) - design.vlnvs - EITHER_BIN_TO_RES)
+    stale = sorted(set(board.pynq.ip_drivers) - design.vlnvs - set().union(*HLS_OR_RTL))
     assert not stale, f'bindto entries that match no cell in {HWH.name}: {stale}'
-    # The eventq64_rev1208 build has the HLS block and the bin2res build the
-    # RTL one. Both builds are in use until the bin2res build has passed on a
-    # board, so the driver names both and a design holds exactly one.
-    assert len(EITHER_BIN_TO_RES & design.vlnvs) == 1
+    # The HLS and RTL builds are both in use until the RTL ones have passed on
+    # a board. A design holds exactly one of each pair.
+    for pair in HLS_OR_RTL:
+        assert len(pair & design.vlnvs) == 1, pair
 
 
 def test_each_addressed_cell_gets_its_driver(board, design):
@@ -164,7 +170,10 @@ def test_the_registered_vlnvs_are_exactly_these(board):
         'xilinx.com:ip:axis_switch:1.1': 'AxisSwitch',
         'xilinx.com:module_ref:axis2mm:1.0': 'AXIS2MMIP',
         'xilinx.com:module_ref:bin2res:1.0': 'BinToResIP',
+        'xilinx.com:module_ref:cap_filter_iq:1.0': 'FilterIQ',
+        'xilinx.com:module_ref:cap_filter_phase:1.0': 'FilterPhase',
         'xilinx.com:module_ref:iq_transform:1.0': 'IQTransform',
+        'xilinx.com:module_ref:sweep_acc:1.0': 'IQSweepAccumulator',
         'xilinx.com:module_ref:trigger_subsystem:1.0': 'TriggerSubsystemV2',
     }
     assert board.package_vlnvs == board.pynq.ip_drivers
