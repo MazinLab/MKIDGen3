@@ -223,17 +223,6 @@ def setup_logging(name):
     return logging.getLogger(name)
 
 
-def _which_one_bit_set(x, nbits):
-    """
-    Given the number x that only has a single bit set return the index of that bit.
-    Return None if no bits < nbits bit is set (e.g. nbits=16 will check bits 0-15)
-    """
-    for i in range(nbits):
-        if x & (1 << i):
-            return i
-    return None
-
-
 # Packing uint16 pairs into uint32 words lives in mkidgen3.recordfmt (which
 # needs it for FIR reload packets and imports nothing but numpy). The old
 # implementation here shifted uint16 scalars by 16, which numpy >= 2 weak

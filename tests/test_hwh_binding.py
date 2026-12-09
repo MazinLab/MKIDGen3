@@ -123,31 +123,11 @@ EXPECTED_HIERARCHY_DRIVERS = {
     'rfdc': 'RFDCHierarchy',
 }
 
-# VLNVs still registered by classes for hardware that is not in this build.
-# They are deleted with those classes; until then they are the only bindto
-# entries allowed to miss the HWH.
-LEGACY_VLNVS = {
-    'mazinlab:mkidgen3:dac_table_axim:1.33',
-    'mazinlab:mkidgen3:fake_trigger:0.1',
-    'mazinlab:mkidgen3:iq_gen:0.5',
-    'mazinlab:mkidgen3:photon_fifo_packetizer:0.1',
-    'mazinlab:mkidgen3:photon_maxi:0.2',
-    'mazinlab:mkidgen3:postage_filter:0.2',
-    'mazinlab:mkidgen3:postage_filter_w_interconn:0.1',
-    'mazinlab:mkidgen3:postage_maxi:0.2',
-    'mazinlab:mkidgen3:resonator_ddc_control:1.0',
-    'mazinlab:mkidgen3:resonator_dds:1.33',
-    'mazinlab:mkidgen3:switch_on_last:0.1',
-    'mazinlab:mkidgen3:trigger:0.4',
-}
-
-
 def test_every_bindto_vlnv_is_a_cell_of_the_design(board, design):
     # Exact string comparison, as pynq does it: 'axis2mm: 1.0' with a stray
     # space, or 'MazinLab' against 'mazinlab', binds nothing.
-    stale = sorted(set(board.pynq.ip_drivers) - design.vlnvs - LEGACY_VLNVS)
+    stale = sorted(set(board.pynq.ip_drivers) - design.vlnvs)
     assert not stale, f'bindto entries that match no cell in {HWH.name}: {stale}'
-    assert not LEGACY_VLNVS & design.vlnvs
 
 
 def test_each_addressed_cell_gets_its_driver(board, design):
@@ -160,6 +140,27 @@ def test_each_addressed_cell_gets_its_driver(board, design):
         assert driver is not None, (
             f'{cell} ({vlnv}) has no driver after `import mkidgen3`')
         assert driver.__name__ == expected, (cell, vlnv, driver.__name__)
+
+
+def test_the_registered_vlnvs_are_exactly_these(board):
+    # Independent of the HWH file being present: one entry per driver class,
+    # nothing for hardware that is not in the supported build.
+    assert {vlnv: driver.__name__
+            for vlnv, driver in board.pynq.ip_drivers.items()} == {
+        'MazinLab:mkidgen3:pps_synchronizer_control:0.3': 'PPSSync',
+        'mazinlab:mkidgen3:bin_to_res:1.36': 'BinToResIP',
+        'mazinlab:mkidgen3:filter_iq:0.3': 'FilterIQ',
+        'mazinlab:mkidgen3:filter_phase:0.6': 'FilterPhase',
+        'mazinlab:mkidgen3:iq_sweep_acc:0.2': 'IQSweepAccumulator',
+        'xilinx.com:ip:axi_fifo_mm_s:4.3': 'AxisFIFO',
+        'xilinx.com:ip:axis_switch:1.1': 'AxisSwitch',
+        'xilinx.com:module_ref:axis2mm:1.0': 'AXIS2MMIP',
+        'xilinx.com:module_ref:iq_transform:1.0': 'IQTransform',
+        'xilinx.com:module_ref:trigger_subsystem:1.0': 'TriggerSubsystemV2',
+    }
+    assert board.package_vlnvs == board.pynq.ip_drivers
+    assert [driver.__name__ for driver in board.pynq.hierarchy_drivers] == [
+        'CaptureHierarchy', 'DACTableURAM', 'PhasematchDriver', 'RFDCHierarchy']
 
 
 def test_no_driver_binds_a_cell_it_was_not_written_for(board, design):

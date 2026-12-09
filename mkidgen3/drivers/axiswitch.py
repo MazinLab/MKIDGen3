@@ -43,32 +43,3 @@ class AxisSwitch(DefaultIP):
         """Commit config, triggers a soft 16 cycle reset"""
         self.write(0x0000, 0x2)
 
-
-class SwitchOnLast(DefaultIP):
-    bindto = ['mazinlab:mkidgen3:switch_on_last:0.1']
-
-    def __init__(self, description):
-        super().__init__(description=description)
-
-    def set_driver(self, slave=0, disable=False):
-        """Set the slave for the output"""
-        slave = max(min(slave, 5), 0)
-        if disable:
-            self.register_map.enable = False
-        self.register_map.stream = slave
-
-    def disable(self):
-        """Disable the output"""
-        self.register_map.enable = False
-
-    def enable(self):
-        """Enable the output"""
-        self.register_map.enable = True
-
-    def is_disabled(self):
-        """True iff the output is disabled"""
-        return self.register_map.enable.enable
-
-    def driver_of(self):
-        """Return the driver for the output, output may be disabled"""
-        return self.register_map.stream.stream

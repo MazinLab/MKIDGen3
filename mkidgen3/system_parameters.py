@@ -34,8 +34,6 @@ SYSTEM_BANDWIDTH = 4.096e9  # Hz Full readout bandwidth
 OS = 2  # OPFB Overlap factor
 OPFB_CHANNEL_SAMPLE_RATE = OS * ADC_SAMPLE_RATE / N_OPFB_CHANNELS
 
-PL_DDS_M = 16384
-
 
 # PHASE_IQ_INPUT_FRACTIONAL_BITS = 14  #commented as no clear meaning, no doc, and no usage in codebase
 
@@ -45,7 +43,6 @@ PHASE_FRACTIONAL_BITS = 15
 PL_TOTAL_BYTES = 4 * 1024 ** 3
 SYSTEM_OVERHEAD_BYTES = 2 * 768 * 1024 ** 2
 COMPRESSION_OVERHEAD_BYTES = 128 * 1024 ** 2  #this is complete speculation
-LOWPASSED_IQ_SAMPLE_RATE = 1e6
 MAXIMUM_DESIGN_COUNTRATE_PER_S = 5000
 
 PHOTON_POSTAGE_WINDOW_LENGTH = 127  # Must be 1 less than the HLS value, this is the number of IQ values captured for a photon event

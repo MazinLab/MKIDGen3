@@ -1324,19 +1324,3 @@ class AXIS2MMIP(DefaultIP, _AXIS2MM):
     def __init__(self, description):
         super().__init__(description=description)
 
-
-class AXIS2MMHier(DefaultHierarchy, _AXIS2MM):
-    def __init__(self, description):
-        super().__init__(description)
-        self._core = self.S_AXIL
-        self.read = self._core.read
-        self.mmio = self._core.mmio
-        self.write = self._core.write
-
-    @staticmethod
-    def checkhierarchy(description):
-        try:
-            t = description['ip']['S_AXIL']['type']
-        except KeyError:
-            return False
-        return t == 'xilinx.com:module_ref:axis2mm:1.0'

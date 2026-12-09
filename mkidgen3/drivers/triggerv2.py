@@ -1,13 +1,12 @@
 """
-Driver for the amaranth photon trigger subsystem ("benexperiment" gateware).
+Driver for the amaranth photon trigger subsystem.
 
 This targets the module-reference IP ``xilinx.com:module_ref:trigger_subsystem:1.0``
-(the amaranth mkidaranth trigger merged in gen3-vivado-top PR #8 and extended on
-the benexperiment branch with the phase baseline filter and the v2 photon
-record). It is intentionally distinct from :mod:`mkidgen3.drivers.trigger`,
-which drives the older HLS trigger IPs (``mazinlab:mkidgen3:trigger:0.4`` /
-``photon_maxi:0.2``) with a 64-bit ``(time, id, phase)`` record. The two
-drivers coexist; pynq picks by VLNV.
+(rtl/mkidaranth in the gateware tree) as built into the BxBChan stage-2 W12
+D2-15 firmware: two lanes, 2 us visits, photon record version 3. The driver
+for the older HLS trigger IPs and their 64-bit ``(time, id, phase)`` record is
+gone from this branch; ``mkidgen3.mkidpynq.unpack_photons`` still decodes
+that record from data on disk.
 
 Photon event record v2 (one little-endian 128-bit word per photon)::
 
