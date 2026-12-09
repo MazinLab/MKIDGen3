@@ -277,6 +277,47 @@ class CaptureNotSupported(RuntimeError):
     """
 
 
+class CaptureOverrun(OSError):
+    """A capture completed but beats were dropped on the way to the DMA.
+
+    The transfer has the requested length and is well framed, so nothing
+    else distinguishes it from a good one: every sample after a dropped beat
+    sits at the wrong channel and time. `dropped` is the number of 512 bit
+    beats lost and `tap` the capture source.
+    """
+
+    def __init__(self, what, dropped, tap):
+        self.dropped = dropped
+        self.tap = tap
+        super().__init__(
+            f'{what} from {tap!r} lost {dropped} 512 bit beat(s) between the capture '
+            'switch and the DMA (the DMA could not keep up); the data after the '
+            'first lost beat is shifted and must not be used.')
+
+
+class CaptureUpsizer(DefaultIP):
+    """Drop counter of the RTL capture upsizer (capture/switchboard/capture_upsizer_0).
+
+    The upsizer is the only place a capture beat can be lost: it takes every
+    beat the switch sends and drops whole 512 bit output beats when the DMA
+    holds it off. Builds with the HLS upsizer have no such register and no
+    such cell in their register map.
+    """
+    bindto = ['xilinx.com:module_ref:cap_upsizer:1.0']
+    ADDR_DROPPED = 0x00  # read: beats dropped, stops at 2**32-1; any write clears
+
+    def __init__(self, description):
+        super().__init__(description=description)
+
+    @property
+    def dropped(self):
+        """512 bit beats dropped since the last clear."""
+        return self.read(self.ADDR_DROPPED)
+
+    def clear_dropped(self):
+        self.write(self.ADDR_DROPPED, 0)
+
+
 class CaptureHierarchy(DefaultHierarchy):
     """
     Capture hierarchy of the BxBChan stage-2 build.
@@ -302,6 +343,9 @@ class CaptureHierarchy(DefaultHierarchy):
     def __init__(self, description):
         super().__init__(description)
         self.switch = self.switchboard.axis_switch_0
+        # None on builds with the HLS upsizer, which has no registers.
+        self.upsizer = getattr(self.switchboard, 'capture_upsizer_0', None)
+        self._armed_source = None
         # Keyed by tap name and by index, as they always have been.
         self.filter_iq = {0: self.filter_iq_0, 1: self.filter_iq_1,
                           'rawiq': self.filter_iq_0, 'ddciq': self.filter_iq_1}
@@ -484,6 +528,11 @@ class CaptureHierarchy(DefaultHierarchy):
 
         self.axis2mm.addr = buffer_addr
         self.axis2mm.len = n
+        # While idle the DMA takes and discards the stream, so nothing is
+        # dropped between captures: a count after this clear belongs to the
+        # capture being armed.
+        self.clear_dropped()
+        self._armed_source = source
         _, e = ThreadedPLInterruptManager.get_monitor(self.axis2mm._interrupts['o_int']['fullpath'], id='capheir')
         e.clear()
         getLogger(__name__).debug(f'Starting capture of {format_bytes(n)} ({n // 64} beats) to address {hex(buffer_addr)} from '
@@ -494,6 +543,17 @@ class CaptureHierarchy(DefaultHierarchy):
     def is_ready(self):
         return self.axis2mm.ready
 
+    @property
+    def dropped(self):
+        """512 bit beats dropped since the last arm, or None if this build cannot tell."""
+        if self.upsizer is None:
+            return None
+        return self.upsizer.dropped
+
+    def clear_dropped(self):
+        if self.upsizer is not None:
+            self.upsizer.clear_dropped()
+
     def _raise_capture_errors(self, what, capture_buffer=None):
         """Raise if the DMA latched an error, freeing the buffer first.
 
@@ -501,9 +561,21 @@ class CaptureHierarchy(DefaultHierarchy):
         bursts error still sets the completion flag, so a caller that only
         polls completion returns an unfilled buffer indistinguishable from
         real data. Every waited capture must end with this check.
+
+        Also raises CaptureOverrun when the upsizer dropped beats during the
+        capture (builds with the RTL upsizer). A caller that does not wait
+        should read `dropped` itself once the transfer is complete.
         """
         errors = self.axis2mm.errors()
         if not errors:
+            dropped = self.dropped
+            if dropped:
+                if capture_buffer is not None:
+                    try:
+                        capture_buffer.freebuffer()
+                    except Exception:
+                        pass
+                raise CaptureOverrun(what, dropped, self._armed_source)
             return
         self.axis2mm.clear_error()
         if capture_buffer is not None:

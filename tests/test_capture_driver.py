@@ -434,3 +434,77 @@ def test_pl_ddr_pool_spans(board):
         pool.allocate((1,), 'u1')
     del b, c, d
     assert pool._spans == {}
+
+
+# --- upsizer drop counter (builds with the RTL capture upsizer) --------------
+
+class _Upsizer:
+    """Stand-in for CaptureUpsizer: a count and a log of clears."""
+
+    def __init__(self, events, dropped_after_arm=0):
+        self.events = events
+        self.dropped_after_arm = dropped_after_arm
+        self._dropped = 12345           # left over from before the arm
+
+    @property
+    def dropped(self):
+        return self._dropped
+
+    def clear_dropped(self):
+        self.events.append('clear')
+        self._dropped = self.dropped_after_arm
+
+
+def _capture_with_upsizer(board, monkeypatch, dropped_after_arm):
+    from types import SimpleNamespace
+    from capturefakes import RecordingSwitch
+    events = []
+    upsizer = _Upsizer(events, dropped_after_arm)
+    capture, fakes = make_capture(
+        board, monkeypatch,
+        switchboard=SimpleNamespace(axis_switch_0=RecordingSwitch(), capture_upsizer_0=upsizer))
+    start = fakes.axis2mm.start
+
+    def recording_start(*args, **kwargs):
+        events.append('start')
+        return start(*args, **kwargs)
+
+    fakes.axis2mm.start = recording_start
+    return capture, events
+
+
+def test_no_upsizer_register_means_no_drop_report(rig):
+    capture, fakes = rig
+    assert capture.upsizer is None and capture.dropped is None
+    capture.clear_dropped()                      # nothing to clear, no error
+    capture.capture_iq(256, tap_location='ddciq')
+
+
+def test_every_arm_clears_the_drop_counter_before_the_dma_starts(board, monkeypatch):
+    capture, events = _capture_with_upsizer(board, monkeypatch, dropped_after_arm=0)
+    capture.capture_iq(256, tap_location='ddciq')
+    assert events == ['clear', 'start']
+    assert capture.dropped == 0
+
+
+@pytest.mark.parametrize('method, kwargs, tap', [
+    ('capture_iq', {'n': 256, 'tap_location': 'ddciq'}, 'ddciq'),
+    ('capture_iq', {'n': 256, 'tap_location': 'rawiq'}, 'rawiq'),
+    ('capture_adc', {'n': 4096}, 'adc'),
+    ('capture_phase_pairs', {'n': 256}, 'filtphase'),
+    ('capture_sweep_sums', {'n_frames': 4}, 'iqsweep'),
+])
+def test_a_capture_that_dropped_beats_raises_overrun(board, monkeypatch, method, kwargs, tap):
+    module = board.module('mkidgen3.drivers.capture')
+    capture, events = _capture_with_upsizer(board, monkeypatch, dropped_after_arm=7)
+    with pytest.raises(module.CaptureOverrun) as raised:
+        getattr(capture, method)(**kwargs)
+    assert raised.value.dropped == 7 and raised.value.tap == tap
+    assert isinstance(raised.value, OSError)
+    assert events[:2] == ['clear', 'start']
+
+
+def test_capture_upsizer_register_access(board):
+    module = board.module('mkidgen3.drivers.capture')
+    assert module.CaptureUpsizer.bindto == ['xilinx.com:module_ref:cap_upsizer:1.0']
+    assert module.CaptureUpsizer.ADDR_DROPPED == 0

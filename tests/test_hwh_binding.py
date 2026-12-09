@@ -114,6 +114,20 @@ EXPECTED_IP_DRIVERS = {
     'trigger_subsystem_0': 'TriggerSubsystemV2',
 }
 
+# Register-mapped only in the builds with the RTL capture upsizer, which has a
+# drop counter. Expected exactly when the design has a cell of that type.
+RTL_ONLY_IP_DRIVERS = {
+    'capture/switchboard/capture_upsizer_0': 'CaptureUpsizer',
+}
+
+
+def expected_ip_drivers(design):
+    expected = dict(EXPECTED_IP_DRIVERS)
+    if 'xilinx.com:module_ref:cap_upsizer:1.0' in design.vlnvs:
+        expected.update(RTL_ONLY_IP_DRIVERS)
+    return expected
+
+
 # Hierarchy -> the driver whose checkhierarchy must claim it. Every other
 # hierarchy in the design must be claimed by none.
 EXPECTED_HIERARCHY_DRIVERS = {
@@ -131,12 +145,15 @@ HLS_OR_RTL = [
     {'xilinx.com:module_ref:cap_filter_phase:1.0', 'mazinlab:mkidgen3:filter_phase:0.6'},
     {'xilinx.com:module_ref:sweep_acc:1.0', 'mazinlab:mkidgen3:iq_sweep_acc:0.2'},
 ]
+# The RTL upsizer has a drop counter. The HLS upsizer had no registers, so in
+# the older builds no cell has this type.
+RTL_ONLY = {'xilinx.com:module_ref:cap_upsizer:1.0'}
 
 
 def test_every_bindto_vlnv_is_a_cell_of_the_design(board, design):
     # Exact string comparison, as pynq does it: 'axis2mm: 1.0' with a stray
     # space, or 'MazinLab' against 'mazinlab', binds nothing.
-    stale = sorted(set(board.pynq.ip_drivers) - design.vlnvs - set().union(*HLS_OR_RTL))
+    stale = sorted(set(board.pynq.ip_drivers) - design.vlnvs - set().union(*HLS_OR_RTL) - RTL_ONLY)
     assert not stale, f'bindto entries that match no cell in {HWH.name}: {stale}'
     # The HLS and RTL builds are both in use until the RTL ones have passed on
     # a board. A design holds exactly one of each pair.
@@ -147,7 +164,7 @@ def test_every_bindto_vlnv_is_a_cell_of_the_design(board, design):
 def test_each_addressed_cell_gets_its_driver(board, design):
     # package_vlnvs is what `import mkidgen3` alone registers, which is all
     # the daemon does before it opens the overlay.
-    for cell, expected in EXPECTED_IP_DRIVERS.items():
+    for cell, expected in expected_ip_drivers(design).items():
         assert cell in design.ip, f'{cell} is not register-mapped in the HWH'
         vlnv = design.ip[cell]['type']
         driver = board.package_vlnvs.get(vlnv)
@@ -172,6 +189,7 @@ def test_the_registered_vlnvs_are_exactly_these(board):
         'xilinx.com:module_ref:bin2res:1.0': 'BinToResIP',
         'xilinx.com:module_ref:cap_filter_iq:1.0': 'FilterIQ',
         'xilinx.com:module_ref:cap_filter_phase:1.0': 'FilterPhase',
+        'xilinx.com:module_ref:cap_upsizer:1.0': 'CaptureUpsizer',
         'xilinx.com:module_ref:iq_transform:1.0': 'IQTransform',
         'xilinx.com:module_ref:sweep_acc:1.0': 'IQSweepAccumulator',
         'xilinx.com:module_ref:trigger_subsystem:1.0': 'TriggerSubsystemV2',
@@ -184,7 +202,7 @@ def test_the_registered_vlnvs_are_exactly_these(board):
 def test_no_driver_binds_a_cell_it_was_not_written_for(board, design):
     bound = {cell for cell, description in design.ip.items()
              if description['type'] in board.pynq.ip_drivers}
-    assert bound == set(EXPECTED_IP_DRIVERS)
+    assert bound == set(expected_ip_drivers(design))
 
 
 def test_hierarchy_drivers_claim_exactly_their_hierarchies(board, design):
