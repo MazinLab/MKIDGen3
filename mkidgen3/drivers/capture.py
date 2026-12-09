@@ -1028,6 +1028,10 @@ class CaptureHierarchy(DefaultHierarchy):
         unit_bytes = PHASE_PAIR_GROUP_BYTES if decode else PHASE_PAIR_GROUP_BYTES // 2
         capture_bytes = n * unit_bytes * n_groups
 
+        if decode and not ps_ram_sane(capture_bytes):
+            raise RuntimeError('Not enough RAM to copy the decoded capture out of PL DDR; '
+                               'capture raw and decode in pieces')
+
         try:
             buffer = self._allocate((n, n_groups * unit_bytes // 8, 4), 'i2',
                                     cacheable=self.USE_CACHEABLE_BUFFERS if wait else False)
@@ -1061,7 +1065,7 @@ class CaptureHierarchy(DefaultHierarchy):
         if not decode:
             return buffer
 
-        th2, d2 = decode_phase_pairs(np.array(buffer), n_groups)
+        th2, d2 = decode_phase_pairs(buffer, n_groups)
         # The transfer completed, so nothing is writing: plain release.
         self._release(buffer, False, 'paired phase capture')
         return th2, d2, phase_pair_channels(kept)

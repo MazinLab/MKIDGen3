@@ -199,6 +199,24 @@ def test_decode_phase_pairs_is_two_words_per_group():
     assert list(phase_pair_channels([2])) == list(range(32, 48))
 
 
+def test_decode_phase_pairs_input_forms():
+    from mkidgen3.recordfmt import decode_phase_pairs
+    raw = tap_stream(4, (1, 6))
+    expected = decode_phase_pairs(raw, 2)                # bytes
+    as_i2 = np.frombuffer(raw, np.int16).reshape(8, 8, 4).copy()
+    for form in (bytearray(raw), np.frombuffer(raw, np.uint8), as_i2,
+                 np.frombuffer(raw, np.uint64),
+                 np.asfortranarray(as_i2)):              # not C contiguous
+        th2, d2 = decode_phase_pairs(form, 2)
+        np.testing.assert_array_equal(th2, expected[0])
+        np.testing.assert_array_equal(d2, expected[1])
+    # the planes are copies: the capture buffer can be freed afterwards
+    th2, _ = decode_phase_pairs(as_i2, 2)
+    as_i2[:] = 0
+    np.testing.assert_array_equal(th2, expected[0])
+    np.testing.assert_array_equal(expected[0], _expected(4, (1, 6))[0])
+
+
 def test_decode_phase_pairs_refuses_a_partial_frame():
     from mkidgen3.recordfmt import decode_phase_pairs
     raw = tap_stream(3, (0, 1))
@@ -269,6 +287,13 @@ def test_capture_phase_pairs_raw_signature_defaults(rig):
     assert parameters['decode'].default is False
     assert parameters['groups'].default == 'all'
     assert parameters['tap_location'].default == 'filtphase'
+
+
+def test_capture_phase_pairs_decoded_refuses_what_will_not_fit_in_ps_ram(rig):
+    capture, fakes = rig
+    with pytest.raises(RuntimeError, match='RAM'):
+        capture.capture_phase_pairs(2 ** 19, groups='all', decode=True)  # 4 GiB
+    assert fakes.axis2mm.starts == []
 
 
 def test_capture_phase_pairs_decode_needs_a_waited_capture(rig):

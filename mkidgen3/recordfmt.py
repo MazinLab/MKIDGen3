@@ -465,10 +465,11 @@ def phase_pair_channels(groups):
 def decode_phase_pairs(raw, n_groups):
     """Split a raw paired phase capture into its TH2 and D2 planes.
 
-    ``raw`` is the captured memory in any shape or integer dtype (it is read
-    as a flat run of little-endian int16); ``n_groups`` is how many groups
-    were kept. Returns ``(th2, d2)``, each a new int16 array of shape
-    (n_frames, 16 * n_groups) whose columns follow phase_pair_channels.
+    ``raw`` is the captured memory: an array of any shape and integer dtype,
+    or bytes. It is read in place as a flat run of little-endian int16, so
+    the only copies made are the two planes returned. ``n_groups`` is how
+    many groups were kept. Returns ``(th2, d2)``, each a new int16 array of
+    shape (n_frames, 16 * n_groups) whose columns follow phase_pair_channels.
 
     The span must begin on a frame boundary and hold a whole number of
     frames. axis2mm starts a capture on the beat after a TLAST and
@@ -479,7 +480,10 @@ def decode_phase_pairs(raw, n_groups):
     n_groups = int(n_groups)
     if n_groups <= 0:
         raise ValueError(f'n_groups must be positive, got {n_groups}')
-    flat = np.frombuffer(np.ascontiguousarray(raw).tobytes(), dtype='<i2')
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        flat = np.frombuffer(raw, dtype='<i2')
+    else:
+        flat = np.ascontiguousarray(np.asarray(raw)).reshape(-1).view('<i2')
     per_frame = n_groups * PHASE_PAIR_GROUP_BYTES // 2
     if flat.size == 0 or flat.size % per_frame:
         raise ValueError(
