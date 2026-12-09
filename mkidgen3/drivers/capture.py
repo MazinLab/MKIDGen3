@@ -12,6 +12,8 @@ from ..mkidpynq import N_IQ_GROUPS, MAX_CAP_RAM_BYTES, PL_DDR4_ADDR, \
 from ..system_parameters import N_CHANNELS, N_IQ_GROUPS, N_PHASE_GROUPS, channel_to_iqgroup, channel_to_phasegroup, iqgroup_to_channel, phasegroup_to_channel, ADC_INPUT_WARN
 from ..util import ps_ram_sane, format_bytes
 from ..interrupts import ThreadedPLInterruptManager
+from ..recordfmt import (PHASE_PAIR_GROUP_BYTES, decode_phase_pairs,
+                         phase_pair_channels)
 from .sweepacc import MIN_DISCARD_FRAMES, clamp_discard_frames
 
 
@@ -1110,46 +1112,61 @@ class CaptureHierarchy(DefaultHierarchy):
         return buffer
 
     def capture_phase_pairs(self, n, groups='all', duration=False, tap_location='filtphase',
-                            wait: (bool, dict) = True):
-        """Capture the paired TH2/D2 discriminant tap (th2d2tap builds).
+                            wait: (bool, dict) = True, decode=False):
+        """Capture the paired TH2/D2 phase tap (filter_phase 0.6).
 
-        filter_phase packs four 64-bit tap beats per 256-bit word and only
-        opens a word at an 8-beat group boundary (the tap's user tag
-        advances every TWO beats, so ``user % 4 == 0`` aligns only there;
-        gateware, 2026-08-13). Each kept 16-channel group therefore lands
-        as exactly 4 chunks carrying its LOWER 8 channels; the upper 8
-        never reach the capture bus on this build family. Chunk c holds
-        [TH2(ch), TH2(ch+1), D2(ch), D2(ch+1)] int16 with
-        ch = 16*(c//4) + 2*(c%4) within the kept-group sequence. This
-        method only sizes the capture for that width and returns the RAW
-        chunk buffer shaped (n, 4*n_groups, 4) int16 -- decode to
-        per-channel planes is the daemon's job, where it is testable
-        off-board. Group semantics match capture_phase (16 channels per
-        keep group, even group count). The caller is responsible for
-        knowing the lane actually carries this format.
+        The tap carries both phase planes ahead of the matched filters. Each
+        kept 16-channel group leaves filter_phase as two 32-byte words per
+        frame, 64 bytes, holding eight chunks of four int16
+        [TH2(ch), TH2(ch+1), D2(ch), D2(ch+1)] with ch = 16*group + 2*chunk.
+        See mkidgen3.recordfmt for the format and its sources.
+
+        decode=False (default) is the long-standing raw behaviour, unchanged:
+        ``n`` counts 32-byte units per group, so the capture is n * 32 *
+        n_groups bytes and the returned buffer is shaped (n, 4*n_groups, 4)
+        int16. That sizing dates from filter_phase 0.5, which emitted one
+        word per group; on 0.6 it is HALF a frame per unit, so n units hold
+        n/2 frames and the shape's middle axis is not a channel axis. A
+        caller that wants n frames this way asks for 2*n and decodes the flat
+        span, for instance with recordfmt.decode_phase_pairs(buffer,
+        n_groups). The buffer is the caller's to free.
+
+        decode=True sizes and decodes for 0.6: ``n`` is frames (samples per
+        channel, 500 kHz), the capture is n * 64 * n_groups bytes, and the
+        return value is ``(th2, d2, channels)``: two int16 ndarrays of shape
+        (n, 16*n_groups) copied out of PL DDR, and the channel number of
+        each column (the kept groups in ascending order; an odd group count
+        is padded by the keep setter, so read the channels from here). The
+        capture buffer is released before returning. Needs a waited capture.
+
+        Group semantics are those of FilterPhase.keep.
         """
         if self.filter_phase.get(tap_location, None) is None:
             raise CaptureNotSupported(
                 f'no phase capture tap {tap_location!r} in this overlay '
                 f'(NODDR builds carry no filter_phase); available: '
                 f'{sorted(str(k) for k, v in self.filter_phase.items() if v is not None)}')
+        if decode and not wait:
+            raise ValueError('decode=True needs a waited capture')
 
         if duration:
-            n = int(np.floor(n * 1e-3 * 1e6))
+            # raw units arrive at 1e6 per second per group (two per 2 us
+            # frame); decoded frames at 500e3
+            n = int(np.floor(n * 1e-3 * (500e3 if decode else 1e6)))
 
         if n <= 0:
             raise ValueError('Must request at least 1 sample')
 
         if groups is not None:
             self.filter_phase[tap_location].keep = groups
-        n_groups = len(self.filter_phase[tap_location].keep)
+        kept = self.filter_phase[tap_location].keep
+        n_groups = len(kept)
 
-        # each kept group survives as 4 chunks of 8 bytes (its lower 8
-        # channels); the upper 8 are dropped at the filter_phase packer
-        capture_bytes = n * 32 * n_groups
+        unit_bytes = PHASE_PAIR_GROUP_BYTES if decode else PHASE_PAIR_GROUP_BYTES // 2
+        capture_bytes = n * unit_bytes * n_groups
 
         try:
-            buffer = self._allocate((n, n_groups * 4, 4), 'i2',
+            buffer = self._allocate((n, n_groups * unit_bytes // 8, 4), 'i2',
                                     cacheable=self.USE_CACHEABLE_BUFFERS if wait else False)
         except RuntimeError:
             getLogger(__name__).warning(f'Insufficient space for requested samples.')
@@ -1157,10 +1174,9 @@ class CaptureHierarchy(DefaultHierarchy):
         addr = buffer.device_address
 
         datavolume_mb = capture_bytes / 1024 ** 2
-        # Same beat rate as capture_phase, half the survivors per group (the
-        # packer drops the upper 8 channels). Only the wait-duration
+        # 64 bytes per kept group per 2 us frame. Only the wait-duration
         # estimate; completion is polled.
-        datarate_mbps = 32 * 512 / 4 * n_groups / 128
+        datarate_mbps = PHASE_PAIR_GROUP_BYTES * n_groups * 500e3 / 1024 ** 2
         captime = datavolume_mb / datarate_mbps
 
         getLogger(__name__).debug(
@@ -1179,7 +1195,13 @@ class CaptureHierarchy(DefaultHierarchy):
 
         buffer.invalidate()
 
-        return buffer
+        if not decode:
+            return buffer
+
+        th2, d2 = decode_phase_pairs(np.array(buffer), n_groups)
+        # The transfer completed, so nothing is writing: plain release.
+        self._release(buffer, False, 'paired phase capture')
+        return th2, d2, phase_pair_channels(kept)
 
     def ddc_compare_cap(self, n_points=1024):
         """A helper function to capture data just after bin2res and after the ddc"""

@@ -424,3 +424,67 @@ def unity_coefficient_sets(n, version, n_res=N_RES, n_taps=FIR_TAPS):
     c = np.zeros((int(n_res), n_taps), dtype=np.int16)
     c[:int(n), 0] = UNITY_TAP_BY_VERSION[v]
     return c
+
+
+# --- paired TH2/D2 phase tap (filter_phase 0.6) ----------------------------
+# The 'filtphase' capture tap carries the two phase planes ahead of the
+# matched filters. One tap beat is 64 bits, four little-endian int16:
+#
+#     [TH2(2b), TH2(2b+1), D2(2b), D2(2b+1)]      b = beat, 0..1023
+#
+# so a beat is both lanes of both planes for channels 2b and 2b+1, and a frame
+# (one 2 us visit of all 2048 channels) is 1024 beats. filter_phase packs four
+# beats into a 256-bit word and keeps or drops whole groups of eight beats
+# (group = b // 8 = channel // 16): each kept group leaves as TWO 32-byte
+# words, 64 bytes, per frame. Version 0.5 of the block kept only the first
+# word of each group, and code sized for it gets half the frames it asked for.
+# Source: blocks/iq-capture/src/filter.cpp (filter_phase) and the TH2D2AXIS
+# tap in bd/gen3_top.tcl, both in the gateware tree.
+PHASE_GROUP_CHANNELS = 16
+PHASE_PAIR_BEAT_BYTES = 8
+PHASE_PAIR_GROUP_BYTES = 64
+
+
+def phase_pair_channels(groups):
+    """Channel number of each column decode_phase_pairs returns.
+
+    ``groups`` are the kept 16-channel groups; they leave the tap in
+    ascending order whatever order they were asked for in.
+    """
+    kept = np.array(sorted(set(int(g) for g in groups)), dtype=np.int64)
+    return (kept[:, None] * PHASE_GROUP_CHANNELS
+            + np.arange(PHASE_GROUP_CHANNELS)).reshape(-1)
+
+
+def decode_phase_pairs(raw, n_groups):
+    """Split a raw paired phase capture into its TH2 and D2 planes.
+
+    ``raw`` is the captured memory in any shape or integer dtype (it is read
+    as a flat run of little-endian int16); ``n_groups`` is how many groups
+    were kept. Returns ``(th2, d2)``, each a new int16 array of shape
+    (n_frames, 16 * n_groups) whose columns follow phase_pair_channels.
+
+    The span must begin on a frame boundary and hold a whole number of
+    frames. axis2mm starts a capture on the beat after a TLAST and
+    filter_phase raises TLAST on the last word of the last kept group, which
+    is what puts the first byte of a capture at the first kept group of a
+    frame; this function cannot check that from the data.
+    """
+    n_groups = int(n_groups)
+    if n_groups <= 0:
+        raise ValueError(f'n_groups must be positive, got {n_groups}')
+    flat = np.frombuffer(np.ascontiguousarray(raw).tobytes(), dtype='<i2')
+    per_frame = n_groups * PHASE_PAIR_GROUP_BYTES // 2
+    if flat.size == 0 or flat.size % per_frame:
+        raise ValueError(
+            f'{flat.size * 2} bytes is not a whole number of '
+            f'{n_groups * PHASE_PAIR_GROUP_BYTES}-byte frames '
+            f'({n_groups} groups of {PHASE_PAIR_GROUP_BYTES} bytes)')
+    n_frames = flat.size // per_frame
+    beats_per_group = PHASE_PAIR_GROUP_BYTES // PHASE_PAIR_BEAT_BYTES
+    # frame, group, beat within the group, plane (TH2, D2), lane
+    beats = flat.reshape(n_frames, n_groups, beats_per_group, 2, 2)
+    columns = n_groups * PHASE_GROUP_CHANNELS
+    th2 = beats[:, :, :, 0, :].reshape(n_frames, columns).copy()
+    d2 = beats[:, :, :, 1, :].reshape(n_frames, columns).copy()
+    return th2, d2
