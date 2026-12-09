@@ -2,10 +2,32 @@ import numpy as np
 import scipy.special
 from logging import getLogger
 import logging
-from mkidgen3.gen2 import SweepFile, parse_lo
 from mkidgen3.opfb import quantize_frequencies
 
 DAC_REPLAY_SAMPLES=262144
+
+
+def parse_lo(lofreq, frequencies=None, sample_rate=2.048e9):
+    """Quantize an LO frequency (Hz) to the 2**-16 MHz grid and check it
+    against the tone list. Moved here from the removed gen2 module; daccomb
+    is its only user."""
+    lo = round(lofreq / (2.0 ** -16) / 1e6) * (2.0 ** -16) * 1e6
+
+    try:
+        delta = np.abs(frequencies - lo)
+    except AttributeError:
+        getLogger(__name__).warning('No frequency list yet loaded. Unable to check if LO is reasonable.')
+        return lo
+
+    tofar = delta > sample_rate / 2
+    if tofar.all():
+        getLogger(__name__).warning('All frequencies more than half a sample rate from '
+                                    'the LO. LO: {} Delta min: {} Halfsamp: {} )'.format(lo, delta.min(),
+                                                                                         sample_rate / 2))
+        raise ValueError('LO out of bounds')
+    elif tofar.any():
+        getLogger(__name__).warning('Frequencies more than half a sample rate from the LO exist')
+    return lo
 
 
 def generate_dac_comb(frequencies, n_samples, sample_rate, amplitudes=None, phases=None, iq_ratios=None,
@@ -219,9 +241,3 @@ def daccomb(frequencies, attenuations, phases=None, iq_ratios=None, phase_offset
     else:
         return iq
 
-
-def meccomb(mec_freqfile, lo):
-    freqfile = SweepFile(mec_freqfile)
-    combdata = daccomb(frequencies=freqfile.freq, attenuations=freqfile.atten, phases=freqfile.phases,
-                       iq_ratios=freqfile.iqRatios, globalDacAtten=None, lo=lo)
-    return combdata
