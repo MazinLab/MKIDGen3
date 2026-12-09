@@ -1198,7 +1198,9 @@ class CaptureHierarchy(DefaultHierarchy):
         unit_bytes = PHASE_PAIR_GROUP_BYTES if decode else PHASE_PAIR_GROUP_BYTES // 2
         capture_bytes = n * unit_bytes * n_groups
 
-        if decode and not ps_ram_sane(capture_bytes):
+        # The copy out of PL DDR and the two decoded planes are in PS memory
+        # together: twice the capture.
+        if decode and not ps_ram_sane(2 * capture_bytes):
             raise RuntimeError('Not enough RAM to copy the decoded capture out of PL DDR; '
                                'capture raw and decode in pieces')
 
@@ -1235,13 +1237,17 @@ class CaptureHierarchy(DefaultHierarchy):
         if not decode:
             return buffer
 
-        # The transfer completed, so nothing is writing: plain release. In a
-        # finally, so a decode that raises does not leave the PL DDR span
-        # reserved until the buffer is garbage collected.
+        # One sequential copy out of PL DDR, then decode from PS memory.
+        # Decoding in place read the capture with a stride, twice, through
+        # the uncached PL DDR mapping: 29.8 s for a 118 MB capture on board A
+        # (2026-12-09) against about 1.4 s for a copy and a host decode.
+        # The transfer completed, so nothing is writing: plain release, in a
+        # finally so nothing after this point can leave the span reserved.
         try:
-            th2, d2 = decode_phase_pairs(buffer, n_groups)
+            host = np.array(buffer)
         finally:
             self._release(buffer, False, 'paired phase capture')
+        th2, d2 = decode_phase_pairs(host, n_groups)
         return th2, d2, phase_pair_channels(kept)
 
     def ddc_compare_cap(self, n_points=1024):
