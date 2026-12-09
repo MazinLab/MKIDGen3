@@ -305,6 +305,8 @@ class CaptureUpsizer(DefaultIP):
     """
     bindto = ['xilinx.com:module_ref:cap_upsizer:1.0']
     ADDR_DROPPED = 0x00  # read: beats dropped, stops at 2**32-1; any write clears
+    ADDR_TEST_DROP = 0x04  # bench hook: write N to discard N beats; reads what is left
+    MAX_TEST_DROP = 0xffff
 
     def __init__(self, description):
         super().__init__(description=description)
@@ -316,6 +318,44 @@ class CaptureUpsizer(DefaultIP):
 
     def clear_dropped(self):
         self.write(self.ADDR_DROPPED, 0)
+
+    def force_drop(self, n):
+        """Bench hook: make the upsizer discard its next n 512 bit beats.
+
+        Nothing on a board can hold the capture DMA off long enough to lose a
+        beat, so this is the only way to see `dropped` count and
+        CaptureOverrun raised on hardware. Each discarded beat is counted in
+        `dropped`. Beats that end a packet are never taken, so packets keep
+        their TLAST and the DMA stays framed.
+
+        The upsizer does not know whether a capture is armed. It starts
+        discarding with the first beat after this write, and the capture
+        sources run all the time, so:
+
+          * call it AFTER arming (capture(..., wait=False), then force_drop,
+            then wait), because arming clears `dropped` and beats discarded
+            before the arm are not missing from the capture;
+          * the capture must still be running n beats after the write. At a
+            full rate tap that is n * 2 clocks of 512 MHz, far shorter than
+            the write itself takes, so any capture of a few milliseconds
+            will do;
+          * whatever is left when the capture ends stays pending and comes
+            out of the stream that follows, armed or not. `force_drop(0)`
+            cancels it, and `test_drop_pending` reads it.
+
+        n is at most 65535. Builds before the one that added this register
+        (the tablepack build and earlier) ignore the write: `dropped` stays
+        0 and `test_drop_pending` reads 0.
+        """
+        n = int(n)
+        if not 0 <= n <= self.MAX_TEST_DROP:
+            raise ValueError(f'n must be in [0, {self.MAX_TEST_DROP}], got {n}')
+        self.write(self.ADDR_TEST_DROP, n)
+
+    @property
+    def test_drop_pending(self):
+        """Beats the bench hook has still to discard (0 when it is idle)."""
+        return self.read(self.ADDR_TEST_DROP) & self.MAX_TEST_DROP
 
 
 class CaptureHierarchy(DefaultHierarchy):
@@ -503,7 +543,8 @@ class CaptureHierarchy(DefaultHierarchy):
                 self.axis2mm.len = n
         self.abort()
 
-    def _capture(self, source, n, buffer_addr, armed=None):
+    def _select_source(self, source):
+        """Route the capture switch to source, if it is not there already."""
         if self.switch is not None:
             slave = self.SOURCE_MAP[source]
             # Re-committing an unchanged route resets the switch mid-stream,
@@ -514,6 +555,45 @@ class CaptureHierarchy(DefaultHierarchy):
             if getattr(self, '_committed_route', None) != slave:
                 self.switch.set_driver(slave=slave, commit=True)
                 self._committed_route = slave
+
+    def _frame_sweep_stream(self, acc, timeout=0.25):
+        """Put the idle DMA back on a packet boundary before a sweep burst.
+
+        Call with the switch already on 'iqsweep' and the DMA idle. Returns
+        True if a dump was spent on it.
+
+        While idle the DMA takes and discards its input, and remembers
+        whether the last beat it took ended a packet. Moving the switch away
+        from a running stream cuts that stream wherever it happens to be,
+        usually inside a packet, and the sweep route is then silent. A DMA
+        armed in that state throws beats away until it has seen a TLAST, and
+        the only TLAST coming is the last beat of the result burst: the whole
+        burst is discarded, the transfer never starts, and by the time the
+        timeout reads the flag it says the DMA is framed. That was the first
+        sweep point after a route change timing out with progress 0 on board
+        B (2026-12-09, 8 of 10 trials, HLS and RTL accumulator alike).
+
+        One unarmed dump ends in a TLAST and nothing follows it, so the flag
+        rising also means the dump is over and the DMA can be armed.
+        """
+        if self.axis2mm.tlast_syncd:
+            return False
+        acc.start_point(2, MIN_DISCARD_FRAMES)
+        deadline = time.time() + timeout
+        while not self.axis2mm.tlast_syncd:
+            if time.time() > deadline:
+                raise IOError(
+                    f'The capture DMA is not on a packet boundary and a sweep '
+                    f'accumulator dump did not put it there in {timeout:.2f} s '
+                    f'(accumulator status {acc.status}). Either the dump never '
+                    f'reached the DMA, so the switch route is not live, or the '
+                    f'accumulator did not run, which needs a framed ddciq '
+                    f'stream at its input.')
+            time.sleep(0.0005)
+        return True
+
+    def _capture(self, source, n, buffer_addr, armed=None):
+        self._select_source(source)
         if n % 64:
             raise ValueError('Can only capture in multiples of 64 bytes')
         # Every arm goes through here, so every arm gets the destination
@@ -803,6 +883,8 @@ class CaptureHierarchy(DefaultHierarchy):
             # absorbed by sweep_acc_pinned_lag. Keyed to bitstream identity
             # (double_tap), not left always-on: on the fixed builds the
             # gateware forbids throwaway dumps entirely.
+            self._select_source('iqsweep')
+            self._frame_sweep_stream(acc)
             if double_tap:
                 acc.start_point(2, MIN_DISCARD_FRAMES)
                 time.sleep(0.001)
@@ -953,6 +1035,8 @@ class CaptureHierarchy(DefaultHierarchy):
         try:
             buffer[:] = -1
             buffer.flush()
+            self._select_source('iqsweep')
+            self._frame_sweep_stream(acc)
             self._capture('iqsweep', rows * 32, buffer.device_address,
                           armed=writing)
             acc.start_point(n_frames, discard_frames)

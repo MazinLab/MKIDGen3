@@ -89,6 +89,61 @@ def test_probe_sweep_burst_clamps(rig):
     assert fakes.acc.calls == [(16, 1)]
 
 
+# --- sweep after a route change: the DMA must be on a packet boundary ---------
+# Leaving a running stream cuts it mid packet. An armed DMA then discards
+# everything up to the next TLAST, which on the silent sweep route is the end
+# of the result burst itself (board B, 2026-12-09: progress 0, then a timeout).
+
+NOT_SYNCD = 1 << 26
+
+
+def _dump_reframes(fakes):
+    """Make the fake accumulator's dump end in a TLAST the DMA sees."""
+    start_point = fakes.acc.start_point
+
+    def start_and_frame(n_frames, discard_frames=1):
+        start_point(n_frames, discard_frames)
+        fakes.axis2mm.reg0 &= ~NOT_SYNCD
+    fakes.acc.start_point = start_and_frame
+
+
+def test_sweep_reframes_an_unframed_dma_before_arming(rig):
+    capture, fakes = rig
+    _dump_reframes(fakes)
+    fakes.axis2mm.reg0 = NOT_SYNCD
+    sums = capture.capture_sweep_sums(256, 1, double_tap=False)
+    assert sums.shape == (2048, 4)
+    # one throwaway dump first, then the point itself, and one armed transfer
+    assert fakes.acc.calls == [(2, 1), (256, 1)]
+    assert len(fakes.axis2mm.starts) == 1
+    assert fakes.switch.routes == [4]
+
+
+def test_sweep_spends_no_dump_when_the_dma_is_framed(rig):
+    capture, fakes = rig
+    _dump_reframes(fakes)
+    capture.capture_sweep_sums(256, 1, double_tap=False)
+    capture.capture_sweep_sums(256, 1, double_tap=False)
+    assert fakes.acc.calls == [(256, 1), (256, 1)]
+
+
+def test_sweep_refuses_to_arm_a_dma_it_cannot_reframe(rig):
+    capture, fakes = rig
+    fakes.axis2mm.reg0 = NOT_SYNCD            # and the dump never arrives
+    with pytest.raises(IOError, match='not on a packet boundary'):
+        capture._select_source('iqsweep')
+        capture._frame_sweep_stream(fakes.acc, timeout=0.01)
+    assert fakes.axis2mm.starts == []
+
+
+def test_probe_sweep_burst_reframes_too(rig):
+    capture, fakes = rig
+    _dump_reframes(fakes)
+    fakes.axis2mm.reg0 = NOT_SYNCD
+    capture.probe_sweep_burst(n_frames=16, discard_frames=1, extra_channels=4)
+    assert fakes.acc.calls == [(2, 1), (16, 1)]
+
+
 # --- FilterPhase keep mask ----------------------------------------------------
 
 def _phase_keep_words(filter_phase):
@@ -508,3 +563,26 @@ def test_capture_upsizer_register_access(board):
     module = board.module('mkidgen3.drivers.capture')
     assert module.CaptureUpsizer.bindto == ['xilinx.com:module_ref:cap_upsizer:1.0']
     assert module.CaptureUpsizer.ADDR_DROPPED == 0
+
+
+# --- upsizer bench hook: discard beats on purpose ----------------------------
+# The only way to see the drop counter move on a board.
+
+def test_force_drop_writes_the_count_and_reads_what_is_left(board):
+    module = board.module('mkidgen3.drivers.capture')
+    upsizer = module.CaptureUpsizer(None)
+    upsizer.force_drop(37)
+    assert upsizer.mmio.words[upsizer.ADDR_TEST_DROP] == 37
+    assert upsizer.test_drop_pending == 37
+    upsizer.force_drop(0)                        # cancels
+    assert upsizer.test_drop_pending == 0
+    assert upsizer.ADDR_DROPPED not in upsizer.mmio.words   # the count is untouched
+
+
+@pytest.mark.parametrize('bad', (-1, 65536))
+def test_force_drop_refuses_what_the_register_cannot_hold(board, bad):
+    module = board.module('mkidgen3.drivers.capture')
+    upsizer = module.CaptureUpsizer(None)
+    with pytest.raises(ValueError, match='n must be in'):
+        upsizer.force_drop(bad)
+    assert upsizer.mmio.words == {}

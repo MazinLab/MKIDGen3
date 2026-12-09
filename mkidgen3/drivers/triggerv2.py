@@ -107,9 +107,19 @@ _logger = logging.getLogger(__name__)
 SENTINEL_U64 = np.uint64(0xffff_ffff_ffff_ffff)
 
 # Postage stamps: raw IQ snippets, one 32-bit word per sample (real[15:0],
-# imag[31:16]), 128 samples per stamp at the 2 us visit rate (256 us window,
-# 8 samples of pre-trigger lead-in). One stamp = exactly one 512-byte DMA
-# burst. NOTE (gateware limitation): the per-stamp metadata (bin/cycle/read)
+# imag[31:16]), 128 samples per stamp at the 2 us visit rate (a 256 us
+# window). One stamp = exactly one 512-byte DMA burst.
+#
+# POSTAGE_PRETRIGGER is counted from the trigger's decision, not from the
+# pulse: a stamp starts 8 visits before the visit on which the trigger
+# flagged the channel. The trigger works on the matched filter output, which
+# is later than the IQ stream the stamp is cut from by the delay of the
+# programmed filter plus a few visits of fixed pipeline. So the pulse edge
+# sits 8 + that delay into the stamp. With the unity bank (unit coefficient
+# on the last of the 30 taps) and thresholds at mid level it measured 41.0
+# visits on board B on 2026-12-09, the same on the rev1208 and tablepack
+# builds, which leaves about 40 quiet samples of baseline ahead of the pulse.
+# A different coefficient bank moves it. NOTE (gateware limitation): the per-stamp metadata (bin/cycle/read)
 # is generated in the RTL but never routed to memory, so stamps in a capture
 # carry no channel labels.
 POSTAGE_SAMPLES = 128
@@ -1002,9 +1012,15 @@ class TriggerSubsystemV2(DefaultIP):
         """Capture postage stamps (raw IQ waveform snippets) around triggers.
 
         Each stamp is 128 complex samples of one channel at the 2 us visit
-        rate (a 256 us window with 8 samples of pre-trigger lead-in),
-        captured whenever that channel's trigger fires. Returns a complex64
-        array of shape (n_captured, 128).
+        rate (a 256 us window), captured whenever that channel's trigger
+        fires. Returns a complex64 array of shape (n_captured, 128).
+
+        The stamp starts POSTAGE_PRETRIGGER (8) visits before the visit on
+        which the trigger flagged the channel. That is not 8 visits before
+        the pulse: the trigger sees the pulse through the matched filter,
+        later than the IQ stream by the filter's delay, so the pulse edge
+        lands that much further in (41 visits with the unity bank; see the
+        note at POSTAGE_PRETRIGGER).
 
         bins: a channel number or a sequence of them, at most 4 per lane
         (lane = bin % 2). GATEWARE
