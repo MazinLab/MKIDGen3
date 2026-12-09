@@ -27,9 +27,14 @@ import numpy as np
 
 # --- record version CSR (trigger subsystem, byte offset 0x40) --------------
 RECORD_VERSION_OFFSET = 0x40
-DEFAULT_RECORD_VERSION = 2
-SUPPORTED_RECORD_VERSIONS = (2, 3)
+# The one record version this branch drives on live firmware, and what the
+# RecordVersion CSR reads on it.
+LIVE_RECORD_VERSION = 3
+DEFAULT_RECORD_VERSION = LIVE_RECORD_VERSION
+SUPPORTED_RECORD_VERSIONS = (LIVE_RECORD_VERSION,)
 STAGE2_RECORD_VERSION = dict(version=3, lanes=2, beat_bits=10)
+# Versions whose records can still be decoded from data already on disk.
+DECODABLE_RECORD_VERSIONS = (2, 3)
 
 
 def decode_record_version(word):
@@ -40,10 +45,25 @@ def decode_record_version(word):
 
 
 def check_version(version):
+    """Vet a record version for DECODING (unpack, dtype, time base)."""
+    v = int(version)
+    if v not in DECODABLE_RECORD_VERSIONS:
+        raise ValueError(f'unsupported record version {v}; this library '
+                         f'decodes {DECODABLE_RECORD_VERSIONS}')
+    return v
+
+
+def check_live_version(version):
+    """Vet a record version for anything that programs or reads the board.
+
+    Only the BxBChan stage-2 build is supported live, and it emits v3. Older
+    versions stay decodable (see check_version) but are refused here, so a
+    driver can never be put into another build's geometry.
+    """
     v = int(version)
     if v not in SUPPORTED_RECORD_VERSIONS:
-        raise ValueError(f'unsupported record version {v}; this driver '
-                         f'implements {SUPPORTED_RECORD_VERSIONS}')
+        raise ValueError(f'unsupported record version {v} for live firmware; '
+                         f'this driver supports {SUPPORTED_RECORD_VERSIONS}')
     return v
 
 
@@ -82,7 +102,7 @@ def record_info(version):
     gateware says it is; the two agreeing is the check that this driver
     matches the bitstream.
     """
-    v = check_version(version)
+    v = check_live_version(version)
     return dict(version=v, lanes=TRIGGER_LANES_BY_VERSION[v],
                 beat_bits=FRAME_BEATS_BY_VERSION[v].bit_length() - 1)
 

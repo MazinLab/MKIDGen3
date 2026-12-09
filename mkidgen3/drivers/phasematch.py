@@ -6,7 +6,7 @@ from mkidgen3.fixedpoint import fp_factory
 from mkidgen3.recordfmt import (DEFAULT_RECORD_VERSION, FIR_CONFIG_TDEST,
                                 FIR_LANES_BY_VERSION,
                                 FIR_QUADRATURES_BY_VERSION, FIR_SETS_BY_VERSION,
-                                FIR_TAPS, check_version, fir_config_packet,
+                                FIR_TAPS, check_live_version, fir_config_packet,
                                 fir_reload_last_bytes, fir_reload_packet,
                                 fir_taps_by_quadrature,
                                 fir_taps_from_description, fir_tdest,
@@ -27,8 +27,8 @@ class PhasematchDriver(pynq.DefaultHierarchy):
       channel go out together and are committed by the same config packet,
       so the two planes can never carry templates from different loads.
 
-    The driver defaults to v2. Whoever knows which bitstream is loaded (the
-    daemon, from the hwh) sets ``record_version`` before loading taps.
+    The driver is in v3 geometry from construction. ``record_version`` stays
+    settable because the daemon sets it, and accepts only 3.
     """
 
     N_TEMPLATE_TAPS = FIR_TAPS
@@ -62,7 +62,7 @@ class PhasematchDriver(pynq.DefaultHierarchy):
 
     @record_version.setter
     def record_version(self, version):
-        v = check_version(version)
+        v = check_live_version(version)
         if v != self._record_version:
             # Validate before publishing the new geometry. A v3 mixed-width
             # hierarchy is deliberately invalid under the v2 four-lane view,

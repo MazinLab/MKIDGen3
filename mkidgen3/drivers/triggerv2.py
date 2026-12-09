@@ -87,7 +87,7 @@ except Exception:  # pragma: no cover - allows import (and unpacker tests) off-b
     _PYNQ = False
 
 from mkidgen3.recordfmt import (DEFAULT_RECORD_VERSION, RECORD_VERSION_OFFSET,
-                                SUPPORTED_RECORD_VERSIONS, check_version,
+                                STAGE2_RECORD_VERSION, check_version,
                                 cycle_ns, decode_record_version,
                                 holdoff_cycle_us, record_info, trigger_lane)
 
@@ -559,15 +559,14 @@ class TriggerSubsystemV2(DefaultIP):
         # input_gate setter needs it: see there.
         self._last_config_word = None
         self._warned_blind_gate = False
-        # Record layout in force. Stays at the v2 default until somebody who
-        # knows the overlay carries the stage-1/2 trigger probes the CSR:
-        # on older builds offset 0x40 is not a RecordVersion register.
+        # {version, lanes, beat_bits} once probed or declared. The version
+        # in force is 3 either way; probing checks the bitstream agrees.
         self._record_version_info = None
 
     # ---------- record version ----------
     @property
     def record_version(self):
-        """Photon record version in force (2 unless probed or set)."""
+        """Photon record version in force: always 3 on this branch."""
         if self._record_version_info is None:
             return DEFAULT_RECORD_VERSION
         return self._record_version_info['version']
@@ -580,18 +579,19 @@ class TriggerSubsystemV2(DefaultIP):
     def probe_record_version(self):
         """Read the RecordVersion CSR (byte offset 0x40) and cache it.
 
-        Only call this on an overlay already known to carry the stage-1/2
-        trigger -- established from the hwh (the IQ transform peripheral is
-        present), never by probing the bus blind.
+        Raises RuntimeError unless the word decodes to exactly what the
+        supported build reports (version 3, 2 lanes, 10 beat bits): this
+        driver programs no other geometry, so a bitstream that says anything
+        else must not be driven with it.
         """
         word = self.read(RECORD_VERSION_OFFSET)
         info = decode_record_version(word)
-        if info['version'] not in SUPPORTED_RECORD_VERSIONS:
+        if info != STAGE2_RECORD_VERSION:
             raise RuntimeError(
                 f'RecordVersion CSR reads {word:#010x} -> record version '
                 f'{info["version"]}, lanes {info["lanes"]}, beat_bits '
-                f'{info["beat_bits"]}; this driver implements '
-                f'{SUPPORTED_RECORD_VERSIONS}')
+                f'{info["beat_bits"]}; this driver supports only '
+                f'{STAGE2_RECORD_VERSION}')
         self._record_version_info = info
         return info
 
@@ -600,8 +600,8 @@ class TriggerSubsystemV2(DefaultIP):
 
         The geometry comes from mkidgen3.recordfmt and is never restated
         here: a second copy of {lanes, beat_bits} could drift out of step
-        with trigger_lane() and nothing would notice. Raises ValueError on an
-        unsupported version.
+        with trigger_lane() and nothing would notice. Raises ValueError for
+        any version but 3, the only one this branch drives.
         """
         self._record_version_info = record_info(version)
 

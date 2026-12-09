@@ -184,11 +184,13 @@ class _FakeTrigger(TriggerSubsystemV2):
         self.writes.append((offset, value))
 
 
-def test_record_version_defaults_to_v2_until_probed():
+def test_record_version_is_v3_without_probing():
     t = _FakeTrigger()
-    assert t.record_version == DEFAULT_RECORD_VERSION
+    assert DEFAULT_RECORD_VERSION == 3
+    assert t.record_version == 3
     assert t.record_version_info is None
-    assert t.reads == []          # never probed blind
+    assert t.photon_dtype is PHOTON_V3_DTYPE
+    assert t.reads == []          # the default costs no bus access
 
 
 def test_probe_record_version_reads_0x40_and_caches():
@@ -199,44 +201,47 @@ def test_probe_record_version_reads_0x40_and_caches():
     assert t.record_version_info == dict(version=3, lanes=2, beat_bits=10)
 
 
-def test_probe_record_version_refuses_an_unknown_version():
-    t = _FakeTrigger(record_version_word=0x0000A207)
+@pytest.mark.parametrize('word', (
+    0x0000A207,     # an unknown version
+    0x00009402,     # the old four-lane v2 build: decodable, not drivable
+    0x00009403,     # v3 claimed with v2 geometry
+    0x00000000,     # a bitstream with no RecordVersion register
+))
+def test_probe_record_version_refuses_anything_but_the_stage2_word(word):
+    t = _FakeTrigger(record_version_word=word)
     with pytest.raises(RuntimeError, match='record version'):
         t.probe_record_version()
+    assert t.record_version_info is None
 
 
 def test_set_record_version_without_touching_the_bus():
     t = _FakeTrigger()
     t.set_record_version(3)
     assert t.record_version == 3 and t.reads == []
-    with pytest.raises(ValueError, match='record version'):
-        t.set_record_version(1)
+    for other in (1, 2, 4):
+        with pytest.raises(ValueError, match='record version'):
+            t.set_record_version(other)
+    assert t.record_version == 3
 
 
 def test_set_record_version_uses_the_canonical_geometry():
-    # The complete dict, both versions: a declared version must carry the
-    # same lanes/beat_bits as recordfmt's tables, not a private copy that
-    # can drift out of step with trigger_lane().
-    expected = {2: dict(version=2, lanes=4, beat_bits=9),
-                3: dict(version=3, lanes=2, beat_bits=10)}
-    for v in SUPPORTED_RECORD_VERSIONS:
-        t = _FakeTrigger()
-        t.set_record_version(v)
-        assert t.record_version_info == expected[v]
-        assert t.record_version_info == record_info(v)
-        assert t.record_version == v
-        assert t.reads == []
-
-
-@pytest.mark.parametrize(('version', 'expected_visits'), ((2, 30), (3, 15)))
-def test_configure_baseline_converts_microseconds_to_version_visits(
-        version, expected_visits):
+    # A declared version must carry the same lanes/beat_bits as recordfmt's
+    # tables, not a private copy that can drift out of step with
+    # trigger_lane().
+    assert SUPPORTED_RECORD_VERSIONS == (3,)
     t = _FakeTrigger()
-    t.set_record_version(version)
+    t.set_record_version(3)
+    assert t.record_version_info == dict(version=3, lanes=2, beat_bits=10)
+    assert t.record_version_info == record_info(3)
+    assert t.reads == []
+
+
+def test_configure_baseline_converts_microseconds_to_2us_visits():
+    t = _FakeTrigger()      # no probe, no declaration: v3 is the default
 
     t.configure_baseline(enable=True, shift=10, holdoff_us=30)
 
-    assert t.writes == [(13 * 4, expected_visits),
+    assert t.writes == [(13 * 4, 15),
                         (12 * 4, 1 | (10 << 1))]
 
 
@@ -409,30 +414,22 @@ def test_v3_saturated_record_is_still_distinct_from_the_sentinel():
     assert bool(up['pileup']) is True
 
 
-def test_capture_postage_groups_bins_by_the_version_lane_rule(monkeypatch):
+def test_capture_postage_groups_bins_two_lanes_without_a_probe(monkeypatch):
     # Drives the real capture_postage grouping. The per-lane cap raises
     # before any bus access, so patching the pynq flag is enough to reach it.
     monkeypatch.setattr('mkidgen3.drivers.triggerv2._PYNQ', True)
-    t = _FakeTrigger()
-    t.set_record_version(3)
-    # Five even bins are five LANE-0 bins on v3 (lane = bin % 2) and overflow
-    # the 4-per-lane cap. Under the old `bin & 3` they spread over lanes 0
-    # and 2, slip the cap, and get programmed into the wrong engines.
+    t = _FakeTrigger()      # never probed, never declared
+    # Five even bins are five LANE-0 bins (lane = bin % 2) and overflow the
+    # 4-per-lane cap. Under the old default (`bin % 4` until somebody probed)
+    # they spread over lanes 0 and 2, slipped the cap, and were programmed
+    # into the wrong engines.
     with pytest.raises(ValueError, match=r'per lane \(lane = bin % 2\)'):
         t.capture_postage([0, 2, 4, 6, 8])
-    t.set_record_version(2)
-    with pytest.raises(ValueError, match=r'per lane \(lane = bin % 4\)'):
-        t.capture_postage([0, 4, 8, 12, 16])
     assert t.reads == []          # grouping never touches the bus
 
 
-def test_postage_lane_grouping_is_version_keyed():
+def test_postage_lane_grouping_is_two_lanes_by_default():
     from mkidgen3.recordfmt import trigger_lane
     t = _FakeTrigger()
-    assert t.record_version == 2
-    assert [trigger_lane(b, t.record_version) for b in (0, 1, 2, 3, 4)] \
-        == [0, 1, 2, 3, 0]
-    t.set_record_version(3)
     assert [trigger_lane(b, t.record_version) for b in (0, 1, 2, 3, 4)] \
         == [0, 1, 0, 1, 0]
-    assert t.photon_dtype is PHOTON_V3_DTYPE

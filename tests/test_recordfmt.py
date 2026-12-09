@@ -8,8 +8,10 @@ import pytest
 
 from mkidgen3.recordfmt import (RECORD_VERSION_OFFSET, DEFAULT_RECORD_VERSION,
                                 SUPPORTED_RECORD_VERSIONS,
+                                DECODABLE_RECORD_VERSIONS, LIVE_RECORD_VERSION,
                                 STAGE2_RECORD_VERSION, decode_record_version,
-                                check_version, cycle_ns, holdoff_cycle_us,
+                                check_version, check_live_version,
+                                cycle_ns, holdoff_cycle_us,
                                 trigger_lane, record_info,
                                 CYCLE_NS_BY_VERSION,
                                 HOLDOFF_CYCLE_US_BY_VERSION,
@@ -19,8 +21,11 @@ from mkidgen3.recordfmt import (RECORD_VERSION_OFFSET, DEFAULT_RECORD_VERSION,
 
 def test_offset_and_default():
     assert RECORD_VERSION_OFFSET == 0x40
-    assert DEFAULT_RECORD_VERSION == 2
-    assert SUPPORTED_RECORD_VERSIONS == (2, 3)
+    assert LIVE_RECORD_VERSION == 3
+    assert DEFAULT_RECORD_VERSION == 3
+    assert SUPPORTED_RECORD_VERSIONS == (3,)
+    # v2 records on disk must stay readable
+    assert DECODABLE_RECORD_VERSIONS == (2, 3)
 
 
 def test_decode_record_version_stage2_word():
@@ -31,13 +36,20 @@ def test_decode_record_version_stage2_word():
                                                       beat_bits=9)
 
 
-def test_check_version():
+def test_check_version_is_the_decoder_check():
     assert check_version(3) == 3
     assert check_version(2) == 2
     with pytest.raises(ValueError, match='record version'):
         check_version(1)
     with pytest.raises(ValueError, match='record version'):
         check_version(4)
+
+
+def test_check_live_version_accepts_only_v3():
+    assert check_live_version(3) == 3
+    for other in (1, 2, 4):
+        with pytest.raises(ValueError, match='record version'):
+            check_live_version(other)
 
 
 def test_time_constants_are_version_keyed():
@@ -62,8 +74,9 @@ def test_record_info_is_derived_from_the_canonical_tables():
     # The whole point: nobody restates {lanes, beat_bits}, so a declared
     # version can never disagree with trigger_lane() or the frame geometry.
     assert record_info(3) == dict(version=3, lanes=2, beat_bits=10)
-    assert record_info(2) == dict(version=2, lanes=4, beat_bits=9)
     assert record_info(3) == STAGE2_RECORD_VERSION  # matches the CSR word
+    with pytest.raises(ValueError, match='record version'):
+        record_info(2)                       # decodable, not drivable
     for v in SUPPORTED_RECORD_VERSIONS:
         info = record_info(v)
         assert info['version'] == v
