@@ -7,7 +7,10 @@ import mkidgen3.registers as registers
 from enum import Enum, IntFlag
 from math import floor
 
-from pynq import DefaultIP
+try:
+    from pynq import DefaultIP
+except ImportError:  # off-board: importable for unit tests, unusable
+    DefaultIP = object
 
 NS_PER_SEC = 1000 * 1000 * 1000
 SUBNS_PER_NS = 256
@@ -218,7 +221,7 @@ class PPSSync(DefaultIP):
 
         if mode == PPSMode.PPS_SYNC or mode == PPSMode.PPS_FREERUN:
             if skew is None:
-                skew = self.sample_skew(timeout, poll)
+                skew = self.sample_skew(timeout, poll, pps_source=pps_source)
             if start_second is None:
                 start_second = time.time() + 1
                 if start_second % 1.0 > 0.75:
@@ -258,8 +261,12 @@ class PPSSync(DefaultIP):
             sanity_mode |= SanityMode.RESYNC
         self.sanity_mode = sanity_mode
 
+        # start_after is in seconds, like start_second. This compared it with
+        # time.time_ns(), which is always larger, so the wait never happened
+        # and a PPS mode could arm up to a second early and start on the edge
+        # before the one whose second had been loaded.
         if start_after is not None:
-            while time.time_ns() < start_after:
+            while time.time() < start_after:
                 time.sleep(poll)
 
         self.mode = mode
@@ -303,7 +310,7 @@ class PPSSync(DefaultIP):
             time.sleep(poll)
         raise TimeoutError("Capture didn't occur before timeout")
 
-    def sample_skew(self, timeout=5, poll=0):
+    def sample_skew(self, timeout=5, poll=0, pps_source=PPSSource.PPS0):
         """Captures the sub-second portion of the system time at a PPS Edge
         The PPS Engine should be stopped before you call this. Should be
         accurate to less than 50 microseconds with the system under reasonable
@@ -315,6 +322,8 @@ class PPSSync(DefaultIP):
             The amount of time to wait for a PPS Edge in seconds
         poll : float
             The time between checking for a capture in seconds
+        pps_source : PPSSource
+            The PPS input to sample
 
         Returns
         -------
@@ -324,7 +333,10 @@ class PPSSync(DefaultIP):
         assert (
             self.mode == PPSMode.STOPPED and self.delay_ns == 0
         ), "Turn off the counter, and set the delay to zero"
-        self.start_engine(PPSMode.PPS_SYNC, timeout, poll)
+        # By keyword: positionally these land on start_second and skew. skew=0
+        # is explicit so the engine does not come back here to sample it.
+        self.start_engine(PPSMode.PPS_SYNC, skew=0, pps_source=pps_source,
+                          timeout=timeout, poll=poll)
         pps_time = time.time_ns()
         self.stop_engine()
         return pps_time % NS_PER_SEC
@@ -441,7 +453,9 @@ class PPSSync(DefaultIP):
         # subns just won't be accurate
         ns = self.ns
         after_secs = self.secs
-        if after_secs != self.secs:
+        if after_secs != secs:
+            # the seconds counter rolled over between the reads: ns may
+            # belong to either second, so read again
             return self.current_time_ns
         return _make_time_ns(secs, ns, 0)
 
