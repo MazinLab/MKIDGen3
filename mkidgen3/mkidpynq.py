@@ -203,11 +203,15 @@ class CaptureBufferRelease:
 
 N_IQ_GROUPS = 256
 
+# The 64-bit (time, id, phase) photon record of the HLS trigger that preceded
+# the amaranth trigger subsystem. No firmware this branch drives emits it; the
+# dtype and unpacker stay so captures already on disk can still be read (the
+# client classes in mkidgen3.server use them).
 PHOTON_DTYPE = np.dtype([('time', np.uint64), ('phase', np.int16), ('id', np.uint16)])
 
 def unpack_photons(x, out=None, n=0):
     """
-    Unpack packed photons, optionally accumulating them into an existing output array
+    Unpack packed 64-bit photons, optionally accumulating them into an existing output array
 
     Args:
         x: an array of packed photons
@@ -269,51 +273,6 @@ def get_pldram_addr(hwhpath):
     return pldram_addr
 
 
-def dma_status(dma):
-    # dma.recvchannel.idle,dma.sendchannel.idle
-    msg = ("DMA:\n"
-           f" Buffer Length: {dma.buffer_max_size} bytes\n"
-           " MM2s\n"
-           f" Idle:{dma.sendchannel.idle}\n"
-           f" MM2S_DMASR (status):{hex(dma.mmio.read(4))}\n"
-           f" MM2S_SA (ptr) :{hex(dma.mmio.read(24))}\n"
-           f" MM2S_LENGTH (len):{dma.mmio.read(40)}\n"
-           " S2MM\n"
-           f" Idle:{dma.recvchannel.idle}\n"
-           f" S2MM_DMASR (status):{hex(dma.mmio.read(52))}\n"
-           f" S2MM_DA (ptr) :{hex(dma.mmio.read(72))}\n"
-           f" S2MM_LENGTH (len):{dma.mmio.read(88)}")
-    print(msg)
-
-
-# LUT of property addresses for our data-driven properties
-_qpsk_props = [("transfer_symbol", 0), ("transfer_fft", 4),
-               ("transfer_time", 60), ("reset_symbol", 8), ("reset_fft", 12),
-               ("reset_time", 48), ("packetsize_symbol", 16),
-               ("packetsize_rf", 20), ("packetsize_fft", 24),
-               ("packetsize_time", 52), ("autorestart_symbol", 36),
-               ("autorestart_fft", 40), ("autorestart_time", 56),
-               ("lfsr_rst", 28), ("enable", 32), ("output_gain", 44)]
-
-
-# Func to return a MMIO getter and setter based on a relative addr
-
-
-def _mimo_attacher(class_def, mimo_regs):
-    # Generate getters and setters based on mimo_regs
-    def _create_mmio_property(addr):
-        def _get(self):
-            return self.read(addr)
-
-        def _set(self, value):
-            self.write(addr, value)
-
-        return property(_get, _set)
-
-    for (name, addr) in mimo_regs:
-        setattr(class_def, name, _create_mmio_property(addr))
-
-
 def check_description_for(description, kinds, check_version=False, force_dict=False):
     if isinstance(kinds, str):
         kinds = (kinds,)
@@ -332,21 +291,3 @@ def print_plstatus():
     from pynq import PL
     print(f"PL Bitfile: {PL.bitfile_name}\nPL Timestamp: {PL.timestamp}\n")
 
-
-class DummyOverlay:
-    class DummyBuffer(np.ndarray):
-        def freebuffer(self):
-            pass
-
-    class DummyCap:
-        @staticmethod
-        def capture(csize, *args, **kwargs):
-            n = csize * 2
-            return np.random.uniform(low=-10000, high=10000, size=n).astype(np.int16).view(DummyOverlay.DummyBuffer)
-
-        @staticmethod
-        def ready():
-            return True
-
-    def __init__(self, bitstream, *args, **kwargs):
-        self.capture = DummyOverlay.DummyCap()
