@@ -85,11 +85,11 @@ def test_running_core_is_busy_not_done():
 
 
 # --- DMA TLAST framing --------------------------------------------------------
-# capture.py imports pynq unconditionally, so this half only runs on the board.
+# capture.py imports pynq unconditionally, so it is taken from the copy of the
+# package imported against a stand-in pynq (see boardstubs).
 
-def test_tlast_syncd_reads_bit26_inverted():
-    pytest.importorskip('pynq')
-    from mkidgen3.drivers.capture import _AXIS2MM
+def test_tlast_syncd_reads_bit26_inverted(board):
+    _AXIS2MM = board.module('mkidgen3.drivers.capture')._AXIS2MM
 
     class _Fake(_AXIS2MM):
         def __init__(self, reg):
