@@ -19,6 +19,7 @@ class _TriggerControlModel:
 
     def __init__(self):
         self.gate = 0
+        self.new_gateware = False   # True: honours gate_only (bit 38)
         self.rows = {}          # bin -> (threshold, holdoff, postage, enabled)
         self.commits = []       # bin of every config strobe, in order
         self._shadow0 = 0
@@ -32,7 +33,9 @@ class _TriggerControlModel:
         elif word == 5:
             v = self._shadow0 | ((value & 0xffffffff) << 32)
             self.gate = v & 1
-            cw = v >> 1
+            if self.new_gateware and (v >> 38) & 1:
+                return
+            cw = (v >> 1) & ((1 << 37) - 1)
             b = cw & 0x7ff
             self.rows[b] = ((cw >> 11) & 0xffff, (cw >> 27) & 0xff,
                             (cw >> 35) & 1, (cw >> 36) & 1)
@@ -41,7 +44,10 @@ class _TriggerControlModel:
             raise AssertionError(f'unexpected write to word {word}')
 
     def read(self, offset):
-        assert offset // 4 == 4
+        word = offset // 4
+        if word == 24:                      # QueueStatus: depth 64 when the
+            return 64 if self.new_gateware else 0   # build has gate_only
+        assert word == 4
         return self.gate
 
 
@@ -124,3 +130,29 @@ def test_both_words_are_written_low_word_first():
     model.writes.clear()
     drv.input_gate = 1
     assert [word for word, _ in model.writes] == [4, 5]
+
+
+def test_gate_writes_carry_the_gate_only_bit():
+    drv, model = _driver()
+    drv.configure_channel(5, -700, 12, enabled=True)
+    n = len(model.writes)
+    drv.input_gate = 1
+    (w0, _), (w1, hi) = model.writes[n:]
+    assert (w0, w1) == (4, 5)
+    assert (hi >> 6) & 1 == 1               # bit 38 of the register
+    # configure_channel must NOT set it, or the row would not be written
+    n = len(model.writes)
+    drv.configure_channel(6, -700, 12, enabled=True)
+    assert (model.writes[n + 1][1] >> 6) & 1 == 0
+
+
+def test_blind_gate_is_silent_and_harmless_on_gateware_with_gate_only(caplog):
+    drv, model = _driver()
+    model.new_gateware = True
+    model.rows[0] = (0xfb50, 25, 0, 1)      # configured by an earlier driver object
+    with caplog.at_level(logging.WARNING):
+        drv.input_gate = 1
+    assert model.gate == 1
+    assert model.rows[0] == (0xfb50, 25, 0, 1)
+    assert model.commits == []
+    assert not caplog.records

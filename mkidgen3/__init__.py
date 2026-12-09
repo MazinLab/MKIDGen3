@@ -1,6 +1,15 @@
 from logging import getLogger
 
 try:
+    from importlib.metadata import PackageNotFoundError, version as _version
+    try:
+        __version__ = _version("mkidgen3")
+    except PackageNotFoundError:   # running from a source tree that is not installed
+        __version__ = "unknown"
+except ImportError:
+    __version__ = "unknown"
+
+try:
     import pynq
     from .drivers import *
     from .equipment_drivers import *
