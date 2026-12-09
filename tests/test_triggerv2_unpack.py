@@ -431,3 +431,43 @@ def test_postage_lane_grouping_is_two_lanes_by_default():
     t = _FakeTrigger()
     assert [trigger_lane(b, t.record_version) for b in (0, 1, 2, 3, 4)] \
         == [0, 1, 0, 1, 0]
+
+
+# --- the photon drain's public surface: flush state and parked buffers --------
+
+def test_flush_pending_reads_bit_24_of_the_dma_control_word():
+    from mkidgen3.drivers.triggerv2 import TriggerRegisters as R, _HuskyDMA
+
+    class _Bus:
+        def __init__(self):
+            self.words, self.writes = {}, []
+
+        def read(self, offset):
+            return self.words.get(offset, 0)
+
+        def write(self, offset, value):
+            self.writes.append((offset, value))
+
+    bus = _Bus()
+    dma = _HuskyDMA(bus, R.TRIG_DMA)
+    control = (R.TRIG_DMA + R.DMA_CONTROL) * 4
+    bus.words[control] = 4096
+    assert dma.flush_pending is False
+    dma.flush()
+    assert bus.writes == [(control, 4096 | 1 << 24)]
+    bus.words[control] = 4096 | 1 << 24            # the gateware holds it
+    assert dma.flush_pending is True
+    bus.words[control] = 4096 | 1 << 25            # fault alone is not a flush
+    assert dma.flush_pending is False
+
+
+def test_parked_buffers_are_adopted_whole_and_parked_in_queue_order():
+    t = _FakeTrigger()
+    a, b, c = object(), object(), object()
+    assert t.adopt_parked() == []
+    t.park([(a, 0), (b, 128)])
+    assert t.parked_chunks == 2
+    t.park([(c, 5)])                                # behind what is parked
+    entries = t.adopt_parked()
+    assert entries == [(a, 0), (b, 128), (c, 5)]
+    assert t.parked_chunks == 0 and t.adopt_parked() == []

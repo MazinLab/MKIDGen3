@@ -73,7 +73,8 @@ Operational notes:
   driver and resumed by the next capture call (see ``CaptureTimeout``). The
   supported gateware does implement flush (``_HuskyDMA.flush``), but the
   parking behaviour is deliberately unchanged: gen3d runs the production
-  photon drain itself and relies on ``parked_chunks`` and ``_inflight``.
+  photon drain itself and takes over the parked buffers with
+  ``adopt_parked`` and returns them with ``park``.
 * ``capture_postage`` drives the per-lane postage engines; stamps are raw
   unlabeled IQ snippets (the RTL's stamp metadata never reaches memory).
 * Trigger holdoff counts visit cycles of 2 us. ``us_to_holdoff(us)``
@@ -548,6 +549,26 @@ class _HuskyDMA:
         self._p.write((self._b + _Reg.DMA_CONTROL) * 4,
                       (self.buffer_size & 0xffffff) | (1 << 24))
 
+    @property
+    def flush_pending(self):
+        """True while a flush has been asked for and is not yet complete.
+
+        The bit clears itself when the flush is done, and done means every
+        burst written so far has been acknowledged by the memory, so the
+        buffers can be read once this is False. What a flush does depends on
+        what the DMA holds when it is set:
+
+          * records waiting, a buffer in use or queued: they are written,
+            the burst is completed with all-ones records, the buffer is
+            retired, and the bit clears when the last burst is acknowledged;
+          * nothing waiting and no buffer in use: no address is taken and
+            nothing is written. The bit clears as soon as the bursts of the
+            previous buffer are acknowledged, at once if none is outstanding;
+          * records waiting and no address queued: the bit stays set until
+            an address is pushed.
+        """
+        return bool(self._rd_multi(_Reg.DMA_CONTROL, 1) >> 24 & 1)
+
 
 class TriggerSubsystemV2(DefaultIP):
     """Control-bank driver for the amaranth trigger subsystem.
@@ -896,6 +917,38 @@ class TriggerSubsystemV2(DefaultIP):
     def parked_chunks(self):
         """Number of chunk buffers parked by a previous timed-out capture."""
         return len(self._inflight)
+
+    def adopt_parked(self):
+        """Take over the parked photon buffers and leave none parked.
+
+        Returns a list of (buffer, taken), oldest first. Each buffer's
+        address is still queued in the trigger DMA: the gateware has started
+        writing it or will write it next, and it cannot be taken back out of
+        the queue. ``taken`` is the number of records of that buffer a
+        previous reader has already returned, so the next reader starts
+        there.
+
+        The caller now owns the buffers. It must either drain them (and free
+        each one once the DMA has moved past it) or hand them back with
+        park(). Dropping them would leave the DMA writing into memory nobody
+        holds.
+        """
+        entries, self._inflight = self._inflight, []
+        return entries
+
+    def park(self, entries):
+        """Hand photon buffers whose addresses are still queued to the driver.
+
+        ``entries`` is a list of (buffer, taken) as adopt_parked returns,
+        oldest first. They go behind any buffers already parked, which is
+        the order their addresses were queued in. The next capture_photons
+        or adopt_parked resumes them.
+
+        Park only buffers whose address the DMA still holds. A buffer the DMA
+        has finished with belongs to its reader and should be freed.
+        """
+        for buffer, taken in entries:
+            self._inflight.append((buffer, int(taken)))
 
     def capture_photons(self, n_chunks=8, events_per_chunk=4096, timeout=10.0,
                         with_headers=False, partial='raise'):
