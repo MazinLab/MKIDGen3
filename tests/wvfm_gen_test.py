@@ -1,9 +1,9 @@
 import pytest
 
-# server.waveform pulls in the IF board driver (pyserial), util (pyzmq,
-# pyyaml) and matplotlib at import. Without them this module is skipped
-# rather than aborting collection for the whole directory.
-for _name in ('serial', 'zmq', 'yaml', 'matplotlib'):
+# server.waveform pulls in the IF board driver (pyserial), util (pyyaml) and
+# matplotlib at import. Without them this module is skipped rather than
+# aborting collection for the whole directory.
+for _name in ('serial', 'yaml', 'matplotlib'):
     pytest.importorskip(_name)
 
 from mkidgen3.server.waveform import WaveformFactory, FreqlistWaveform

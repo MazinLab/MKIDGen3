@@ -23,6 +23,9 @@ REQUIRED_MEMBERS = (
     'mkidgen3/drivers/triggerv2.py',
     'mkidgen3/drivers/phasematch.py',
     'mkidgen3/drivers/capture.py',
+    'mkidgen3/drivers/sweepacc.py',
+    'mkidgen3/drivers/fftgain.py',
+    'mkidgen3/server/waveform.py',
 )
 
 
@@ -50,6 +53,17 @@ def test_wheel_builds_and_carries_the_drivers(tmp_path):
         members = set(z.namelist())
     for m in REQUIRED_MEMBERS:
         assert m in members, f'{m} missing from {name}'
+    # The FeedlineReadoutServer and its client are retired: waveform.py is
+    # the one module left under server/, and the extras that installed the
+    # rest are gone with it.
+    assert sorted(m for m in members if m.startswith('mkidgen3/server/')) == [
+        'mkidgen3/server/__init__.py', 'mkidgen3/server/waveform.py']
+    metadata = next(m for m in members if m.endswith('.dist-info/METADATA'))
+    with zipfile.ZipFile(wheels[0]) as z:
+        lines = z.read(metadata).decode().splitlines()
+    extras = sorted(line.split(': ', 1)[1] for line in lines
+                    if line.startswith('Provides-Extra: '))
+    assert extras == ['anritsu', 'board', 'plotting']
 
     # Inspecting zip members is weaker than exercising Python's real import
     # machinery. Install without a venv or dependencies, then run isolated

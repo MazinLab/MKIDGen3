@@ -13,7 +13,7 @@ the copy the other tests imported. The fake records what the real pynq
 metaclasses record (``bindto`` VLNVs and hierarchy drivers), so a test can ask
 what would be registered on the board.
 
-Only pynq is always faked. ``serial``, ``zmq``, ``yaml`` and ``fpbinary`` are
+Only pynq is always faked. ``serial``, ``yaml`` and ``fpbinary`` are
 used when installed and replaced by empty stand-ins when not, which is enough
 for import; code that really calls into them must skip without the real one.
 """
@@ -23,7 +23,7 @@ import types
 
 import numpy as np
 
-_OPTIONAL = ('serial', 'zmq', 'yaml', 'fpbinary')
+_OPTIONAL = ('serial', 'yaml', 'fpbinary')
 
 
 class FakeBuffer(np.ndarray):
@@ -162,11 +162,6 @@ def _make_optional(name):
     if name == 'serial':
         module.Serial = type('Serial', (), {})
         module.SerialException = type('SerialException', (Exception,), {})
-    elif name == 'zmq':
-        module.NOBLOCK = 1
-        module.EAGAIN = 11
-        module.Socket = type('Socket', (), {})
-        module.ZMQError = type('ZMQError', (Exception,), {})
     elif name == 'fpbinary':
         def _unavailable(*args, **kwargs):
             raise RuntimeError('fpbinary is not installed; this is a stand-in')

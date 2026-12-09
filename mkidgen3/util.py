@@ -4,13 +4,11 @@ import os
 import yaml
 import importlib.resources
 from logging import getLogger
-import zmq
 from mkidgen3.opfb import opfb_bin_number, opfb_bin_center
 import numpy.typing as nt
 from mkidgen3.system_parameters import (OPFB_CHANNEL_SAMPLE_RATE, ADC_SAMPLE_RATE, N_OPFB_CHANNELS, DAC_FREQ_MIN,
                                         DAC_FREQ_MAX, DAC_FREQ_RES)
 from typing import Iterable
-import subprocess
 
 
 def pseudo_random_tones(n: int, buffer: float = 300e3, spread: bool = True, exclude: Iterable = None) -> (
@@ -326,21 +324,3 @@ def do_asyncio_thing(thing, use_new_thread=False):
     if newloop:
         loop.close()
 
-
-class AbortedException(Exception):
-    pass
-
-
-def check_zmq_abort_pipe(pipe):
-    try:
-        abort = pipe.recv(zmq.NOBLOCK)
-        raise AbortedException(abort)
-    except zmq.ZMQError as e:
-        if e.errno != zmq.EAGAIN:
-            raise
-
-
-def check_active_jupyter_notebook():
-    """Get a list of jupyter notebooks that are running and return true if any have 'http' in the listing """
-    x = subprocess.run(['jupyter', 'notebook', 'list'], capture_output=True)
-    return False  # 'http' in x.stdout.decode()

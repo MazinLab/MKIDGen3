@@ -29,7 +29,6 @@ N_OPFB_CHANNELS = 4096  # Number of OPFB channels
 N_CHANNELS = 2048  # Number of DDC (resonator) channels
 N_PHASE_GROUPS = 128  # See HLS and the phase drivers, the AXI streams are 16 channels wide
 N_IQ_GROUPS = 256  # See HLS and the iq drivers, the AXI streams are 8 channels wide
-N_POSTAGE_CHANNELS = 8  # see HLS and the postage filter driver
 SYSTEM_BANDWIDTH = 4.096e9  # Hz Full readout bandwidth
 OS = 2  # OPFB Overlap factor
 OPFB_CHANNEL_SAMPLE_RATE = OS * ADC_SAMPLE_RATE / N_OPFB_CHANNELS
@@ -39,13 +38,6 @@ OPFB_CHANNEL_SAMPLE_RATE = OS * ADC_SAMPLE_RATE / N_OPFB_CHANNELS
 
 # cordic output scaled radians [-1,1] is 18 bits, signed, 3 integer, 15 fractional, truncated to the low 16 bits
 PHASE_FRACTIONAL_BITS = 15
-
-PL_TOTAL_BYTES = 4 * 1024 ** 3
-SYSTEM_OVERHEAD_BYTES = 2 * 768 * 1024 ** 2
-COMPRESSION_OVERHEAD_BYTES = 128 * 1024 ** 2  #this is complete speculation
-MAXIMUM_DESIGN_COUNTRATE_PER_S = 5000
-
-PHOTON_POSTAGE_WINDOW_LENGTH = 127  # Must be 1 less than the HLS value, this is the number of IQ values captured for a photon event
 
 
 from mkidgen3.equipment_drivers.ifboard import MAX_IN_ATTEN, IF_ATTN_STEP, MAX_OUT_ATTEN

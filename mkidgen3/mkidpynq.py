@@ -180,9 +180,9 @@ class CaptureBufferRelease:
 N_IQ_GROUPS = 256
 
 # The 64-bit (time, id, phase) photon record of the HLS trigger that preceded
-# the amaranth trigger subsystem. No firmware this branch drives emits it; the
-# dtype and unpacker stay so captures already on disk can still be read (the
-# client classes in mkidgen3.server use them).
+# the amaranth trigger subsystem. No firmware this branch drives emits it and
+# nothing in the package calls these any more; the dtype and unpacker stay so
+# captures already on disk can still be read (tests/test_photon64.py).
 PHOTON_DTYPE = np.dtype([('time', np.uint64), ('phase', np.int16), ('id', np.uint16)])
 
 def unpack_photons(x, out=None, n=0):

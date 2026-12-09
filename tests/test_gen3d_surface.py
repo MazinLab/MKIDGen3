@@ -58,7 +58,6 @@ def test_modules_and_functions(board):
 
 def test_waveform_factory_signature():
     pytest.importorskip('serial')
-    pytest.importorskip('zmq')
     pytest.importorskip('yaml')
     pytest.importorskip('matplotlib')
     from mkidgen3.server.waveform import WaveformFactory

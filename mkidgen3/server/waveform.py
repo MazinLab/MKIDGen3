@@ -309,16 +309,14 @@ if __name__ == '__main__':
     Test code for debugging waveform generation.
     """
     from mkidgen3.util import pseudo_random_tones
-    from mkidgen3.server.feedline_config import *
     import matplotlib.pyplot as plt
 
     tone = 400e6
     exclude = np.array([tone - 4e6, tone - 3e6, tone - 2e6, tone - 1e6, tone, tone + 1e6, tone + 2e6, tone + 3e6, tone + 4e6])
     random_tones = pseudo_random_tones(n=2048, buffer=300e3, spread=True, exclude=exclude)
     wvfm_tones = np.append(np.array([tone]), random_tones)
-    wvfm_cfg = WaveformConfig(
-        waveform=WaveformFactory(frequencies=wvfm_tones, seed=5, dac_dynamic_range=1 / 150, compute=True))
-    wvfm_fft = np.abs(np.fft.fftshift(np.fft.fft(wvfm_cfg.waveform.output_waveform)))
+    wvfm = WaveformFactory(frequencies=wvfm_tones, seed=5, dac_dynamic_range=1 / 150, compute=True)
+    wvfm_fft = np.abs(np.fft.fftshift(np.fft.fft(wvfm.output_waveform)))
     freqs = np.linspace(-2.048e9, 2.048e9 - 7.8125e3, 2 ** 19)
     plt.plot(freqs, wvfm_fft)
     plt.xlim(395e6, 405e6)

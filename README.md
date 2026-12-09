@@ -7,12 +7,14 @@ This document, package, and the firmware are still in high flux. APIs, resource 
 ### Download the Repo
 `git clone --recursive https://github.com/MazinLab/MKIDGen3.git`
 
-To install the client version of the repo for interacting with the board:
+To install the package off the board (waveform generation, record decoding and the tests; the drivers themselves need pynq):
 
 ```
 cd MKIDGen3
-pip install -e '.[client,plotting]'
+pip install -e '.[plotting]'
 ```
+
+This branch (`stage2-bxbchan`) holds the drivers for one firmware generation, the BxBChan stage-2 W12 D2-15 build. The board is controlled by the `gen3d` daemon in [MazinLab/Gen3Control](https://github.com/MazinLab/Gen3Control), which imports this package. The FeedlineReadoutServer and its client that earlier branches carried under `mkidgen3/server/` are not on this branch, and neither are the `server`, `client` and `sccommon` extras that installed them.
 
 ### Build the Bitstream
 See the instructions in [https://github.com/MazinLab/gen3-vivado-top/blob/main/README.md](the firmware repo)
@@ -36,7 +38,7 @@ Now install the MKIDGen3 code that runs on the RFSoC
 ```
 cd ~/src/mkidgen3
 source /etc/profile.d/pynq_venv.sh
-sudo pip install -e '.[server,plotting]'
+sudo pip install -e '.[board,plotting]'
 ```
 
 To use the interpreter within PyCharm use /usr/local/share/pynq-venv/bin/python as the remote interpreter, execute with sudo, and ensure that the following envirnoment variables are set:

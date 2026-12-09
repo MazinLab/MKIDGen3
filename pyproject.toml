@@ -6,7 +6,7 @@ build-backend = "pdm.backend"
 dynamic = ["version"]
 
 name = "mkidgen3"
-description = "Drivers and Client/Server control library for Mazin Labs 3rd generation MKID readout"
+description = "Drivers and control library for Mazin Labs 3rd generation MKID readout"
 readme = "README.md"
 
 # Listed names per poster on the wall feel free to adjust
@@ -48,24 +48,8 @@ anritsu = [
   "requests>=2.25.0"
 ]
 
-sccommon = [
-  "pyzmq>=23.2.0",
-  "blosc2>=2.2.0",
-  "tqdm>=4.64.0", # TODO: Put this with plotting?
-]
-
-server = [
-  "psutil>=5.9.0",
-  "mkidgen3[board,sccommon]",
-]
-
-client = [
-  "h5py>=3.10.0",
-  "hdf5plugin>=4.4.0",
-  "npy-append-array==0.9.16", # TODO: This project appears very, possibly vendor this or reevaluate use
-  "mkidgen3[sccommon]",
-]
-
+# server/waveform.py imports matplotlib at module scope, so this extra is
+# needed wherever WaveformFactory is used, the board included.
 plotting = [
   "matplotlib>=3.5.1"
 ]
