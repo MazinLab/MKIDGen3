@@ -200,6 +200,16 @@ class FreqlistWaveform(Waveform):
         if self.quant_vals is None:
             self.__values = self._compute_waveform()
 
+            if not self.__values.any():
+                # Every amplitude is zero. A tone of zero amplitude is simply
+                # absent from the comb, so a comb of them is a silent table.
+                # There is no peak to normalize to: quantize_to_int divided by
+                # zero here and the phase search then failed on a variable it
+                # had never set.
+                self.quant_vals = np.zeros(self.__values.shape, dtype=np.complex128)
+                self.quant_error = 0.0
+                return self.quant_vals
+
             self.quant_vals, self.quant_error = quantize_to_int(self.__values, resolution=DAC_RESOLUTION, signed=True,
                                                                 word_length=ADC_DAC_INTERFACE_WORD_LENGTH,
                                                                 dyn_range=self.dac_dynamic_range, return_error=True)
@@ -207,6 +217,27 @@ class FreqlistWaveform(Waveform):
                 self._optimize_random_phase(max_quant_err=1 * predict_quantization_error(resolution=DAC_RESOLUTION),
                                             max_attempts=3)
         return self.quant_vals
+
+    @property
+    def norm_divisor(self) -> float | None:
+        """
+        The peak the waveform was divided by when it was quantized. Read only.
+
+        The table is always scaled so that its largest real or imaginary sample is full scale times
+        dac_dynamic_range, so the amplitudes given are relative. This is the divisor of that scaling:
+        quant_vals is round(max_allowed * raw / norm_divisor) shifted up to the DAC word, where raw is what
+        _compute_waveform returned and max_allowed is the largest DAC code quantize_to_int allows. The IFFT path
+        of _compute_waveform (no IQ ratios or phase offsets) carries the 1 / 2**19 of the inverse transform, so a
+        tone of amplitude a has a raw amplitude of a / 2**19 there. On the loop path it is a times that tone's
+        IQ ratio factors.
+
+        None until the waveform has been computed. 0.0 for a comb whose amplitudes are all zero, which is
+        written as zeros and not divided by anything.
+        """
+        x = self.__values
+        if self.quant_vals is None or x is None:
+            return None
+        return float(max(x.real.max(), x.imag.max(), np.abs(x.real.min()), np.abs(x.imag.min())))
 
     def _compute_waveform(self, phases: Iterable | None = None) -> nt.NDArray[np.complex64]:
         """

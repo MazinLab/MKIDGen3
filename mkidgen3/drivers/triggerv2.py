@@ -42,7 +42,13 @@ little-endian)::
                              a fault until characterised on real pulses.
     pad     [127:122] zero
 
-Photon time on v3 = cycle * 2 us + dt * 7.8125 ns.
+Photon time on v3 = cycle * 2 us + dt * 7.8125 ns, which is late by a
+constant. ``cycle`` is the visit on which the event finalized. That is one
+visit after the peak sample, because the estimator needs the sample after the
+peak, and ``dt`` is measured from the peak sample. So the peak is at
+(cycle - 1) * 2 us + dt * 7.8125 ns in the trigger's own time, and the filters
+ahead of the trigger add a further fixed delay. Differences between photon
+times are exact. photon_times_ns does not subtract the visit.
 
 Chunks: the trigger DMA writes fixed-size chunks of packed events to buffers
 whose physical addresses software pushes into an address FIFO. Reading the

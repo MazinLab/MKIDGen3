@@ -6,6 +6,7 @@ in the supported build). They need the real fpbinary, which does the
 quantization; without it those tests skip.
 """
 import hashlib
+import logging
 from types import SimpleNamespace
 
 import numpy as np
@@ -77,3 +78,26 @@ def test_post_configure_attaches_the_ddc_and_the_dac_table_alias(
     assert overlay.dac_table is dactable
     # the interrupt-name fix only applies to a nested axi_intc
     assert quirks.Overlay(overlay).interrupt_mangled is False
+
+
+@pytest.mark.parametrize(('phases', 'clipped'), (
+    ([-4.0, 0.5], True),
+    ([-np.pi, 0.5], False),
+    ([3.0, -3.0], False),
+))
+def test_configure_warns_when_it_clips_a_phase_offset(board, monkeypatch,
+                                                      caplog, phases, clipped):
+    # Phase offsets outside [-pi, pi] are clipped, as the docstring says, but
+    # nothing said so when it happened.
+    ddc = board.module('mkidgen3.drivers.ddc')
+    written = []
+    monkeypatch.setattr(ddc.ThreepartDDC, '_configure',
+                        lambda self, tones, centers: written.append(tones))
+    with caplog.at_level(logging.WARNING, logger=ddc.__name__):
+        ddc.ThreepartDDC(None).configure(tones=np.array([10.3e6, -55.2e6]),
+                                         phase_offset=phases)
+    warned = [r for r in caplog.records
+              if r.name == ddc.__name__ and 'clipped' in r.getMessage()]
+    assert bool(warned) is clipped
+    np.testing.assert_allclose(
+        written[0][1, :2], np.clip(np.asarray(phases) / np.pi, -1, 1))

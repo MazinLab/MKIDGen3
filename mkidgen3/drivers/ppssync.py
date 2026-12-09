@@ -257,6 +257,13 @@ class PPSSync(DefaultIP):
         """
         require_commissioned(mode)   # before anything is written
 
+        # ns_per_clk is the 6-bit field counter_config_reg[13:8] and the field
+        # setter does not mask, so a period of 64 ns or more would be written
+        # into the bits above it. Refused here, before anything is written.
+        if not 0 <= clk_period_ns < 64:
+            raise ValueError(
+                f'clk_period_ns must be in [0, 64) ns, got {clk_period_ns!r}')
+
         self.mode = PPSMode.STOPPED
         self.pps_source = pps_source
         self.delay_ns = 0

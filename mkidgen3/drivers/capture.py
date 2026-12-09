@@ -1122,14 +1122,23 @@ class CaptureHierarchy(DefaultHierarchy):
         else:
             return buffer
 
-    def wait(self, duration=0, interrupt=False):
-        """Wait for a capture to complete, use interrupt on axis2mm by default, otherwise sleep for duration"""
+    def wait(self, duration=0, interrupt=False, timeout=None):
+        """Wait for a capture to complete, use interrupt on axis2mm by default, otherwise sleep for duration
+
+        timeout is in seconds. None waits for as long as it takes. Otherwise
+        TimeoutError is raised if the capture has not completed in that time,
+        and the transfer is left as it is: nothing is aborted here.
+        """
         if not interrupt:
+            deadline = None if timeout is None else time.time() + timeout
             while not self.axis2mm.complete:
+                if deadline is not None and time.time() > deadline:
+                    raise TimeoutError(f'Capture did not complete in {timeout:.2f} s')
                 time.sleep(duration / 5000)
         else:
             _, e = ThreadedPLInterruptManager.get_monitor(self.axis2mm._interrupts['o_int']['fullpath'], id='capheir')
-            e.wait()
+            if not e.wait(timeout) and timeout is not None:
+                raise TimeoutError(f'Capture did not complete in {timeout:.2f} s')
             # self.axis2mm.abort()
             # e.clear()
 

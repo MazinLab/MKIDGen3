@@ -102,7 +102,10 @@ class ThreepartDDC:
             phase_offset = np.asarray(phase_offset)
             if freq.size != phase_offset.size:
                 raise ValueError('If provided, phase_offsets must match frequencies')
-            phase_offset = (phase_offset / np.pi).clip(-1, 1)
+            phase_offset = phase_offset / np.pi
+            if (np.abs(phase_offset) > 1).any():
+                getLogger(__name__).warning('Phase offsets outside [-pi, pi] were clipped')
+            phase_offset = phase_offset.clip(-1, 1)
             data[1, :min(freq.size, 2048)] = phase_offset[:2048]
 
         centers = np.zeros(2048, dtype=np.complex64)

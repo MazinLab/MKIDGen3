@@ -139,6 +139,26 @@ def test_force_start_times_out_if_the_engine_never_starts(rig):
                              poll=0.1)
 
 
+# --- the clock period has to fit its register field ------------------------
+
+@pytest.mark.parametrize('period', (64.0, 64, 100.5, 1e6, -0.5, -1,
+                                    float('inf'), float('nan')))
+def test_a_clock_period_that_does_not_fit_the_field_is_refused(rig, period):
+    # ns_per_clk is counter_config_reg[13:8]. 64 was written as bit 14, above
+    # the field, with nothing raised.
+    with pytest.raises(ValueError, match='clk_period_ns'):
+        rig.pps.start_engine(PPSMode.FORCE_START, skew=0, clk_period_ns=period)
+    assert _all_writes(rig) == []            # refused before any register
+    assert rig.armed_at == []
+
+
+def test_the_largest_clock_period_that_fits_is_accepted(rig):
+    rig.pps.start_engine(PPSMode.FORCE_START, skew=0, clk_period_ns=63.5)
+    assert rig.regs.counter_config_reg.value == (63 << 8) | 128
+    rig.pps.start_engine(PPSMode.FORCE_START, skew=0, clk_period_ns=0.5)
+    assert rig.regs.counter_config_reg.value == 128
+
+
 # --- every mode but FORCE_START is refused -----------------------------------
 
 def _all_writes(rig):
