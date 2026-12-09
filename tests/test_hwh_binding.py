@@ -233,6 +233,19 @@ def test_interrupt_controller_is_at_the_top_level(design):
     assert controllers == ['axi_intc_0']
 
 
+def test_fft_gain_gpio_is_present(board, design):
+    fftgain = board.module('mkidgen3.drivers.fftgain')
+    overlay = SimpleNamespace(ip_dict=design.ip)
+    assert fftgain._GPIO_IP_PATH in design.ip
+    assert fftgain.FFTGainControl.present(overlay)
+    # the only GPIO with this shape, so nothing else can be mistaken for it
+    same_shape = [name for name, cell in design.ip.items()
+                  if cell['type'].startswith('xilinx.com:ip:axi_gpio:')
+                  and cell['parameters'].get('C_IS_DUAL') == '1'
+                  and cell['parameters'].get('C_GPIO_WIDTH') == '9']
+    assert same_shape == [fftgain._GPIO_IP_PATH]
+
+
 def test_matched_filter_geometry(board, design):
     recordfmt = board.module('mkidgen3.recordfmt')
     description = dict(design.hierarchies['photon_pipe/phasematch'])

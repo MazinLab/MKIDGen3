@@ -156,18 +156,29 @@ def test_safe_restores_full_shifts():
     assert ctl.total_shift == 13
 
 
+GPIO_PATH = "photon_pipe/opfb/bxbchan/axi_gpio_0"
+OLD_GPIO_PATH = "photon_pipe/opfb/fft/axi_gpio_0"
+GAIN_GPIO_SHAPE = {"C_IS_DUAL": "1", "C_GPIO_WIDTH": "9"}
+
+
 class FakeOverlay:
-    def __init__(self, params):
-        self.ip_dict = {
-            "photon_pipe/opfb/fft/axi_gpio_0": {"parameters": params}
-        }
+    """ip_dict plus the attribute chain from_overlay walks."""
+
+    def __init__(self, params, path=GPIO_PATH):
+        self.ip_dict = {path: {"parameters": params}}
+        self.gpio = object()
+        node = self
+        *hierarchy, leaf = path.split("/")
+        for name in hierarchy:
+            child = type("Hierarchy", (), {})()
+            setattr(node, name, child)
+            node = child
+        setattr(node, leaf, self.gpio)
 
 
-def test_present_detects_mode12_gpio():
-    assert FFTGainControl.present(
-        FakeOverlay({"C_IS_DUAL": "1", "C_GPIO_WIDTH": "9"})
-    )
-    # legacy SysGen scale GPIO: 12 wide, single channel
+def test_present_requires_the_gain_gpio_shape():
+    assert FFTGainControl.present(FakeOverlay(GAIN_GPIO_SHAPE))
+    # a 12 wide single channel GPIO is not the gain control
     assert not FFTGainControl.present(
         FakeOverlay({"C_IS_DUAL": "0", "C_GPIO_WIDTH": "12"})
     )
@@ -177,6 +188,22 @@ def test_present_detects_mode12_gpio():
         ip_dict = {}
 
     assert not FFTGainControl.present(NoGpio())
+
+
+def test_gain_gpio_is_looked_for_only_under_bxbchan():
+    # The standalone BxBFFT builds had the same GPIO under opfb/fft. That
+    # hierarchy does not exist on the supported build and is not consulted.
+    old = FakeOverlay(GAIN_GPIO_SHAPE, path=OLD_GPIO_PATH)
+    assert not FFTGainControl.present(old)
+    with pytest.raises(RuntimeError, match="bxbchan"):
+        FFTGainControl.from_overlay(old)
+
+
+def test_from_overlay_wraps_the_bxbchan_gpio():
+    overlay = FakeOverlay(GAIN_GPIO_SHAPE)
+    control = FFTGainControl.from_overlay(overlay)
+    assert control._gpio is overlay.gpio
+    assert control._gpio is overlay.photon_pipe.opfb.bxbchan.axi_gpio_0
 
 
 # --- detector order probe -----------------------------------------------------

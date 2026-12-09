@@ -1,6 +1,6 @@
-"""Runtime gain control for the BxBFFT (GAIN_CONTROL_STRATEGY=12 builds).
+"""Runtime gain control for the FFT inside the BxBChan channelizer.
 
-The OPFB FFT (BxBFFT 4096-pt, 16 samples/clock, stages radix-16,4,4,4,4)
+The channelizer's FFT (4096-pt, 16 samples/clock, stages radix-16,4,4,4,4)
 exposes four runtime shifter locations, one after each stage except the
 last: ``fft_shifts_i`` packs 2 bits per location (right shift 0-3), added
 to the compile time static shift of 1 at location 0 (which covers the
@@ -10,10 +10,16 @@ below overflow, 1 = 12-18 dB, 2 = 6-12 dB, 3 = within 6 dB. Detector i
 reads the PRE-shift peak at location i, so runtime shift j only affects
 readings at locations > j; detector 0 responds only to the input drive.
 
-Wiring (gen3_top fft hier): GPIO ch1 out [7:0] = shifts, [8] = detector
-reset, through a CDC into the 512 MHz domain; sticky ``overflow_detect_o``
-returns on GPIO ch2. The GPIO resets to 0x0FF = all shifts 3 (maximum
-compensation, overflow proof) so a freshly loaded overlay is always safe.
+Wiring (gen3_top, hierarchy photon_pipe/opfb/bxbchan): GPIO ch1 out [7:0] =
+shifts, [8] = detector reset, through a CDC into the 512 MHz domain; sticky
+``overflow_detect_o`` returns on GPIO ch2. The GPIO resets to 0x0FF = all
+shifts 3 (maximum compensation, overflow proof) so a freshly loaded overlay
+is always safe.
+
+The static shift table and the reversed readback order below were measured on
+the standalone BxBFFT builds, where the same GPIO sat under
+photon_pipe/opfb/fft. They have not been re-measured on the FFT inside
+BxBChan; ``probe_detector_order`` is the bench check.
 
 Shift changes are asynchronous to the stream and corrupt the FFT frames
 in flight: tune during setup, never during an observation. Changing the
@@ -26,14 +32,14 @@ STATIC_SHIFTS = (1, 0, 0, 0)
 N_LOCATIONS = 4
 _SHIFT_MASK = 0xFF
 _RESET_BIT = 0x100
-_GPIO_IP_PATH = "photon_pipe/opfb/fft/axi_gpio_0"
+_GPIO_IP_PATH = "photon_pipe/opfb/bxbchan/axi_gpio_0"
 # Reading -> headroom in bits (reading 0 means "more than 3 bits"; treat
 # as 4 for the last-stage shift heuristic).
 _HEADROOM = {3: 1, 2: 2, 1: 3, 0: 4}
 
 
 class FFTGainControl:
-    """Wraps the fft hier gain GPIO (pynq ``AxiGPIO`` or any object with
+    """Wraps the BxBChan gain GPIO (pynq ``AxiGPIO`` or any object with
     ``channel1.write(val, mask)`` / ``channel2.read()``)."""
 
     STATIC_SHIFTS = STATIC_SHIFTS
@@ -45,10 +51,9 @@ class FFTGainControl:
     # -- discovery ---------------------------------------------------------
     @staticmethod
     def present(overlay):
-        """True when the overlay carries the mode 12 gain GPIO.
-
-        The GPIO address is shared with the legacy SysGen scale GPIO; the
-        mode 12 build is identified by its shape (9-bit dual channel).
+        """True when the overlay carries the gain GPIO at
+        photon_pipe/opfb/bxbchan/axi_gpio_0 with the shape this class drives
+        (dual channel, 9 bits out: four 2-bit shifts and the detector reset).
         """
         try:
             params = overlay.ip_dict[_GPIO_IP_PATH]["parameters"]
@@ -61,9 +66,10 @@ class FFTGainControl:
     def from_overlay(cls, overlay):
         if not cls.present(overlay):
             raise RuntimeError(
-                "this overlay does not carry the BxBFFT mode 12 gain GPIO"
+                "this overlay does not carry the BxBChan FFT gain GPIO at "
+                + _GPIO_IP_PATH
             )
-        return cls(overlay.photon_pipe.opfb.fft.axi_gpio_0)
+        return cls(overlay.photon_pipe.opfb.bxbchan.axi_gpio_0)
 
     # -- shift word --------------------------------------------------------
     @staticmethod
