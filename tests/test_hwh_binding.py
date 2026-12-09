@@ -19,7 +19,7 @@ from xml.etree import ElementTree
 
 import pytest
 
-ARTIFACT = 'bxbchan_v3_w12_sf15_mfscale_eventq64_rev1208_bin2res_d2t15_closed'
+ARTIFACT = 'bxbchan_v3_w12_sf15_mfscale_eventq64_rev1208_caprtl_d2t15_closed'
 
 
 def _find_hwh():
