@@ -87,3 +87,53 @@ def test_probe_sweep_burst_clamps(rig):
     capture, fakes = rig
     capture.probe_sweep_burst(n_frames=16, discard_frames=0, extra_channels=4)
     assert fakes.acc.calls == [(16, 1)]
+
+
+# --- FilterPhase keep mask ----------------------------------------------------
+
+def _phase_keep_words(filter_phase):
+    words = filter_phase.mmio.words
+    mask = 0
+    for i in range(4):
+        mask |= words.get(filter_phase.ADDR_KEEP + 4 * i, 0) << (32 * i)
+    return mask, words[filter_phase.ADDR_LASTGRP]
+
+
+def test_phase_keep_all(rig):
+    _, fakes = rig
+    fakes.filter_phase_0.keep = 'all'
+    assert _phase_keep_words(fakes.filter_phase_0) == ((1 << 128) - 1, 127)
+    assert fakes.filter_phase_0.keep == list(range(128))
+
+
+def test_phase_keep_accepts_a_list_and_pads_with_the_lowest_free_group(rig):
+    _, fakes = rig
+    fakes.filter_phase_0.keep = [5]              # a list used to raise
+    assert fakes.filter_phase_0.keep == [0, 5]
+    assert _phase_keep_words(fakes.filter_phase_0) == ((1 << 5) | 1, 5)
+    fakes.filter_phase_0.keep = (0, 1, 2)
+    assert fakes.filter_phase_0.keep == [0, 1, 2, 3]
+
+
+def test_phase_keep_pad_stays_inside_the_128_groups(rig):
+    _, fakes = rig
+    fakes.filter_phase_0.keep = set(range(127))  # odd; only 127 is free
+    assert fakes.filter_phase_0.keep == list(range(128))
+    assert _phase_keep_words(fakes.filter_phase_0)[1] == 127
+    fakes.filter_phase_0.keep = set(range(1, 128))
+    assert fakes.filter_phase_0.keep == list(range(128))
+
+
+def test_phase_keep_even_sets_are_not_padded(rig):
+    _, fakes = rig
+    fakes.filter_phase_0.keep = {3, 127}
+    assert fakes.filter_phase_0.keep == [3, 127]
+    assert _phase_keep_words(fakes.filter_phase_0) == ((1 << 127) | (1 << 3), 127)
+
+
+@pytest.mark.parametrize('bad', ([128], [-1], [0, 512], []))
+def test_phase_keep_rejects_groups_that_do_not_exist(rig, bad):
+    _, fakes = rig
+    with pytest.raises(ValueError, match='0-127'):
+        fakes.filter_phase_0.keep = bad
+    assert fakes.filter_phase_0.mmio.writes() == []

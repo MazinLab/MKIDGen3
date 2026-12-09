@@ -226,13 +226,15 @@ class FilterPhase(DefaultIP):
     @keep.setter
     def keep(self, groups):
         """
-        Tell the block to preserve phase groups. Set to an iterable of resonator channel phase group numbers (0-129). If
-        iterable contains values > 127 it is assumed numbers indicate resonator channels and the necessary groups
-        will be computed. 'all' may be used as a shortcut.
+        Tell the block to preserve phase groups. Set to an iterable of resonator channel phase group numbers
+        (0-127); use keep_channels to give channels instead. 'all' may be used as a shortcut.
 
         Phases are captured in 128 groups of 16, so to capture the values of resonator channels 0, 37,
         and 2047 groups must be set to either 'all' or should
-        include (0, 2, 127). Note that this will cause phases for channels 0-16, 32-48, and 2032-2047 to be captured.
+        include (0, 2, 127). Note that this will cause phases for channels 0-15, 32-47, and 2032-2047 to be captured.
+
+        An odd number of groups is padded to even with the lowest group not asked for, as it always has been;
+        read .keep back for the set actually kept.
         """
 
         # Determine keep, keep a group if all or if the group number is in groups
@@ -243,12 +245,16 @@ class FilterPhase(DefaultIP):
             keep += 0xFFFFFFFF
             last = N_PHASE_GROUPS-1
         else:
-            if len(groups) % 2:
-                groups.add(set(range(512)).difference(groups).pop())
-            last = int(max(groups))
-
-            if max(groups) > N_PHASE_GROUPS-1 or min(groups) < 0:
+            # Any iterable, not only a set (a list used to fail on .add).
+            groups = set(int(g) for g in groups)
+            if not groups or max(groups) > N_PHASE_GROUPS-1 or min(groups) < 0:
                 raise ValueError(f'Groups must be in range 0-{N_PHASE_GROUPS-1}')
+            if len(groups) % 2:
+                # Pad from the groups that exist. This drew from range(512),
+                # four times the 128 groups there are, so the pad could be a
+                # group the range check then rejected.
+                groups.add(min(set(range(N_PHASE_GROUPS)) - groups))
+            last = int(max(groups))
 
             for g in groups:
                 i = g // 32  # (0-7)
