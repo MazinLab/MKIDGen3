@@ -99,7 +99,10 @@ class MetaRegister:
         self._objcache = obj
         if type(sl) is int:
             val_init = self.__get__(obj)
-            self.__set__(obj, (val_init & (getmask(32) ^ (1 < sl))) | (val << sl))
+            # Clear bit sl, then OR in the new value. This was (1 < sl), a
+            # comparison, which cleared bit 0 for sl > 1 and never cleared
+            # bit sl, so a single-bit field could be set but not cleared.
+            self.__set__(obj, (val_init & (getmask(32) ^ (1 << sl))) | (val << sl))
             return
         checkslice(sl, self.__len__())
         if sl.start is None:

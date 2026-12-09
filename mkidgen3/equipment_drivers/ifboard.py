@@ -198,6 +198,13 @@ class IFBoard(SerialDevice):
             assert fractional is None
             self.trf_control.set_output(freq, wait_for_lock=False)
         else:
+            # The board doubles the TRF3765 output, so the synthesizer is set
+            # to half the LO and the LO range is twice the synthesizer's
+            # [300, 4800] MHz. Checked here in LO units: the synthesizer's own
+            # error quotes its undoubled limits and not the value requested,
+            # so a 500 MHz request read as if it were inside the range.
+            if freq > 9600 or freq < 600:
+                raise ValueError(f'LO frequency {freq} MHz not in [600, 9600] MHz')
             self.trf_control.set_output(freq / 2, wait_for_lock=False, fractional = fractional)
 
     def set_attens(self, output_attens: (float, Tuple[float], List[float], None) = None,
@@ -218,6 +225,7 @@ class IFBoard(SerialDevice):
         current = [attens[v] for v in ('dac1', 'dac2', 'adc1', 'adc2')]
 
         if not isinstance(input_attens, (tuple, list)):
+            input_attens = self._check_total_atten(input_attens, 'input')
             x = min(input_attens, 2 * MAX_IN_ATTEN)
 
             if x!=input_attens:
@@ -229,6 +237,7 @@ class IFBoard(SerialDevice):
             raise ValueError('Incorrect number of input attenuations')
 
         if not isinstance(output_attens, (tuple, list)):
+            output_attens = self._check_total_atten(output_attens, 'output')
             x = min(output_attens, 2 * MAX_OUT_ATTEN)
 
             if x != output_attens:
@@ -244,11 +253,31 @@ class IFBoard(SerialDevice):
 
         new = output_attens + input_attens
         try:
-            attens = [f'{float(n if n is not None else c):.2f}' for n, c in zip(new, current)]
+            values = [float(n if n is not None else c) for n, c in zip(new, current)]
         except TypeError:
             raise ValueError('Attenuations must be float or None')
+        # Individual values are passed on unaltered, so a NaN, an infinity or
+        # a negative number is refused here instead of being formatted into
+        # the AT command.
+        if any(not math.isfinite(v) or v < 0 for v in values):
+            raise ValueError(f'Attenuations must be finite and not negative, got {list(new)}')
+        attens = [f'{v:.2f}' for v in values]
 
         self.send('AT' + ','.join(attens))
+
+    @staticmethod
+    def _check_total_atten(value, name):
+        """Vet a single total attenuation before it is split across two attenuators.
+
+        NaN raises ValueError. A negative value is clamped to 0 dB with a
+        warning, as a value above the maximum is clamped to the maximum.
+        """
+        if value != value:
+            raise ValueError(f'The {name} attenuation is NaN')
+        if value < 0:
+            getLogger(__name__).warning(f'Negative {name} attenuation {value} dB requested. Clipping to 0 dB.')
+            return 0
+        return value
 
     @property
     def powered(self):
@@ -344,8 +373,12 @@ class IFStatus:
         self.adc_attens = (d['attens']['adc1'], d['attens']['adc2'])
         partialcal = not (g['gen2'] or g['g3fcal'])
         s = 'LO gen{} {} mode, {} calibration. PLL {}locked.\n\tReq: {} MHz Attained: {} MHz Err: {} MHz'
+        # JSON has no NaN, so the board can report null for either frequency,
+        # for example before the LO has been set. The error is then NaN.
+        # Subtracting None raised TypeError here.
+        requested = np.nan if g['lo'] is None else g['lo']
         self.lo_mode = s.format('32'[g['gen2']], ('integer', 'fractional')[g['fract']], ('full', 'partial')[partialcal],
-                                ('un', '')[t['pll_locked']], g['lo'], t['f_LO'], (t['f_LO'] or np.nan) - g['lo'])
+                                ('un', '')[t['pll_locked']], g['lo'], t['f_LO'], (t['f_LO'] or np.nan) - requested)
 
     def __str__(self):
         stat = 'IFStatus: {}, boot {}{}. {}\n\tDAC attens: {}\n\tADC Attens: {}'
@@ -364,7 +397,9 @@ class _TRFReg(MetaRegister):
         self.address = address
         self.rwhandle = rwhandle
         self.cached = cached
-        self.nocache = 0
+        # Bits that force a write even when the value matches the cache. This
+        # was hard coded to 0, which ignored the argument.
+        self.nocache = nocache
         self.cache = None
         self.readcache = readcache
 
@@ -577,7 +612,9 @@ class TRFDividerConfig:
 
         rdiv = 1
         if f_ref >=  48:
-            rdiv = math.ceil(48 / f_ref)
+            # f_pfd is f_ref / rdiv and must not exceed 48 MHz. This was
+            # ceil(48 / f_ref), which is 1 for every f_ref in this branch.
+            rdiv = math.ceil(f_ref / 48)
             if rdiv > (1 << 13) - 1:
                 raise ValueError("Reference out of range, cannot make f_pfd <= 48MHz using rdiv")
 
@@ -585,6 +622,11 @@ class TRFDividerConfig:
             pll_div = 1 << pll_div_sel
             nint = math.floor(f_vco_target * rdiv / (f_ref * pll_div))
             nfrac = round((f_vco_target * rdiv / (f_ref * pll_div) - nint) * (1 << 25))
+            if nfrac == 1 << 25:
+                # The fraction rounded up to the modulus, which does not fit
+                # the 25-bit field. Carry it into the integer part.
+                nint += 1
+                nfrac = 0
 
             if nint >= 75:
                 prsc_sel = 1
