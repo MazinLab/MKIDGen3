@@ -546,6 +546,11 @@ class TriggerSubsystemV2(DefaultIP):
         self._hold_shadow = np.zeros(self.N_CHANNELS, np.int32)
         self._en_shadow = np.zeros(self.N_CHANNELS, bool)
         self._shadow_valid = np.zeros(self.N_CHANNELS, bool)
+        # The config field (bits [37:1] of TriggerControl) of the last
+        # channel this object programmed, or None before the first. The
+        # input_gate setter needs it: see there.
+        self._last_config_word = None
+        self._warned_blind_gate = False
         # Record layout in force. Stays at the v2 default until somebody who
         # knows the overlay carries the stage-1/2 trigger probes the CSR:
         # on older builds offset 0x40 is not a RecordVersion register.
@@ -639,7 +644,18 @@ class TriggerSubsystemV2(DefaultIP):
             | ((int(holdoff) & 0xff) << 27) \
             | ((1 << 35) if postage else 0) \
             | ((1 << 36) if enabled else 0)
-        val = (self.input_gate & 1) | (cw << 1)
+        self._write_trigger_control(self.input_gate, cw)
+        self._last_config_word = cw
+
+    def _write_trigger_control(self, gate, config_word):
+        """Commit TriggerControl: input_gate[0] and config[37:1].
+
+        Both words, low first. amaranth-soc holds word 0 in a shadow and
+        commits the whole register on the write of its last word, and that
+        commit strobes every field at once: the gate takes ``gate`` and the
+        config RAM row of the bin named in ``config_word`` is rewritten.
+        """
+        val = (int(gate) & 1) | (int(config_word) << 1)
         self.write(_Reg.TRIGGER_CONTROL * 4, val & 0xffffffff)
         self.write((_Reg.TRIGGER_CONTROL + 1) * 4, (val >> 32) & 0xffffffff)
 
@@ -662,8 +678,43 @@ class TriggerSubsystemV2(DefaultIP):
 
     @input_gate.setter
     def input_gate(self, value):
-        self.write(_Reg.TRIGGER_CONTROL * 4, 1 if value else 0)
-        self.write((_Reg.TRIGGER_CONTROL + 1) * 4, 0)
+        """Set the input gate without changing any channel's configuration.
+
+        The gate shares its register with the write-only per-channel config
+        field, and the register has a single write strobe (TriggerControl in
+        rtl/mkidaranth trigger_peripheral.py): every commit that can change
+        the gate also writes one row of the config RAM, taking the bin and
+        the row from the same write. There is no gate-only write. Writing
+        zeros in the config field, as this setter used to, programmed bin 0
+        with threshold 0, holdoff 0 and enabled = 0 each time the gate moved.
+
+        So the commit carries the config word this object wrote last, which
+        rewrites that one channel with what it already holds.
+
+        Before this object has programmed any channel it knows no row to
+        repeat, and the config RAM cannot be read back. A request that does
+        not change the gate then writes nothing. One that does writes bin 0
+        as all zeros, which is the power-on content of the RAM and so a no-op
+        on a freshly loaded bitstream; if an earlier driver object had
+        configured bin 0, that channel is disabled until it is programmed
+        again, and a warning says so. Programming the channels before first
+        moving the gate avoids the case entirely.
+        """
+        gate = 1 if value else 0
+        word = getattr(self, '_last_config_word', None)
+        if word is None:
+            if (self.input_gate & 1) == gate:
+                return
+            if not getattr(self, '_warned_blind_gate', False):
+                self._warned_blind_gate = True
+                _logger.warning(
+                    'input_gate set to %d before this driver object programmed '
+                    'any channel: the same register write also programs one '
+                    'config row, and with none known it writes bin 0 as '
+                    'disabled. That matches a freshly loaded bitstream; if '
+                    'bin 0 was configured earlier, program it again.', gate)
+            word = 0
+        self._write_trigger_control(gate, word)
 
     # ---------- valves ----------
     @property
