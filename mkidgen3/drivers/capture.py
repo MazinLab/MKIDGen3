@@ -12,6 +12,7 @@ from ..mkidpynq import N_IQ_GROUPS, MAX_CAP_RAM_BYTES, PL_DDR4_ADDR, \
 from ..system_parameters import N_CHANNELS, N_IQ_GROUPS, N_PHASE_GROUPS, channel_to_iqgroup, channel_to_phasegroup, iqgroup_to_channel, phasegroup_to_channel, ADC_INPUT_WARN
 from ..util import ps_ram_sane, format_bytes
 from ..interrupts import ThreadedPLInterruptManager
+from .sweepacc import MIN_DISCARD_FRAMES, clamp_discard_frames
 
 
 class _PLDDRBuffer(np.ndarray):
@@ -711,7 +712,7 @@ class CaptureHierarchy(DefaultHierarchy):
         ladder = {}
         try:
             base = buffer.device_address
-            acc.start_point(2, 0)
+            acc.start_point(2, MIN_DISCARD_FRAMES)
             max_fifo = 0
             progress = 0
             for _ in range(40):
@@ -731,14 +732,18 @@ class CaptureHierarchy(DefaultHierarchy):
             ladder['ladder_error'] = repr(error)
         return ladder
 
-    def capture_sweep_sums(self, n_frames, discard_frames=0, timeout=None,
-                           rows=2048, double_tap=True):
+    def capture_sweep_sums(self, n_frames, discard_frames=MIN_DISCARD_FRAMES,
+                           timeout=None, rows=2048, double_tap=True):
         """One hardware accumulated sweep point from the iq_sweep_acc block.
 
         Returns a (rows, 4) int64 ndarray of [sumI, sumQ, sumII, sumQQ] per
         channel, accumulated over n_frames full frames of the ddciq stream
         (2 MS/s per channel) after skipping discard_frames settling frames.
         Use mkidgen3.drivers.sweepacc.sums_to_mean_rms to get mean/rms.
+
+        discard_frames is clamped to at least 1, here and in every internal
+        start of the accumulator: with 0, iq_sweep_acc 0.2 returns wrong sums
+        for channels 16 to 31 (see mkidgen3.drivers.sweepacc).
 
         The DMA is armed before the accumulator is started because the
         result path has no backpressure.
@@ -764,6 +769,7 @@ class CaptureHierarchy(DefaultHierarchy):
         rows = int(rows)
         if not 1 <= rows <= 2048:
             raise ValueError(f'rows must be in [1, 2048], got {rows}')
+        discard_frames = clamp_discard_frames(discard_frames)
         acc = getattr(self, 'iq_sweep_acc_0', None)
         if acc is None:
             raise RuntimeError('This overlay has no iq_sweep_acc block')
@@ -788,7 +794,7 @@ class CaptureHierarchy(DefaultHierarchy):
             # (double_tap), not left always-on: on the fixed builds the
             # gateware forbids throwaway dumps entirely.
             if double_tap:
-                acc.start_point(2, 0)
+                acc.start_point(2, MIN_DISCARD_FRAMES)
                 time.sleep(0.001)
             self._capture('iqsweep', nbytes,
                           buffer.device_address, armed=writing)
@@ -820,7 +826,7 @@ class CaptureHierarchy(DefaultHierarchy):
                         elif now - stall_seen > 0.005:
                             stalled_one_short = True
                             if double_tap:
-                                acc.start_point(2, 0)
+                                acc.start_point(2, MIN_DISCARD_FRAMES)
                                 tapped = True
                     else:
                         stall_seen = None
@@ -922,6 +928,7 @@ class CaptureHierarchy(DefaultHierarchy):
         acc = getattr(self, 'iq_sweep_acc_0', None)
         if acc is None:
             raise RuntimeError('This overlay has no iq_sweep_acc block')
+        discard_frames = clamp_discard_frames(discard_frames)
         extra_channels = int(extra_channels)
         if extra_channels < 0 or extra_channels % 2:
             raise ValueError('extra_channels must be a nonnegative even number '

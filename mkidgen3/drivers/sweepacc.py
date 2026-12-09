@@ -6,6 +6,14 @@ over n_frames full frames of the ddciq stream (each channel visited at
 fields, one channel per beat, 64 KB total) into capture switch input 4 for
 DMA by axis2mm. One ap_start = one sweep point. The result path has no
 backpressure: arm the capture BEFORE ap_start.
+
+discard_frames must be at least 1 on iq_sweep_acc 0.2. With 0 the generated
+RTL refuses two beats right after it aligns to a frame, and its source does
+not wait: channels 16 to 31 lose their first frame, never see the
+first-sample flag, and accumulate on top of the previous sweep point's sums.
+With 1 all 2048 channels are exact (xsim on the packaged sources, 2026-12-08).
+The C++ is correct, so the fix would need an HLS re-export; until then every
+path that starts the core goes through clamp_discard_frames.
 """
 import numpy as np
 
@@ -34,6 +42,22 @@ def sums_to_mean_rms(sums, n):
     return mean, rms
 
 
+MIN_DISCARD_FRAMES = 1
+
+
+def clamp_discard_frames(discard_frames):
+    """The discard count actually programmed: at least MIN_DISCARD_FRAMES.
+
+    0 is raised to 1 without complaint (it was the historical default and is
+    what the gateware cannot do correctly); a negative count is a caller bug
+    and raises ValueError.
+    """
+    discard_frames = int(discard_frames)
+    if discard_frames < 0:
+        raise ValueError('discard_frames must be nonnegative')
+    return max(MIN_DISCARD_FRAMES, discard_frames)
+
+
 class IQSweepAccumulator(DefaultIP):
     bindto = ['mazinlab:mkidgen3:iq_sweep_acc:0.2']
 
@@ -50,19 +74,20 @@ class IQSweepAccumulator(DefaultIP):
     def __init__(self, description):
         super().__init__(description=description)
 
-    def start_point(self, n_frames, discard_frames=0):
+    def start_point(self, n_frames, discard_frames=MIN_DISCARD_FRAMES):
         """Program one accumulation and pulse ap_start.
 
         The caller must have armed the capture DMA on switch source
         'iqsweep' first; the 2048 beat result burst follows ap_done with no
         flow control.
+
+        discard_frames is clamped to at least 1: with 0 this core returns
+        wrong sums for channels 16 to 31 (see the module docstring).
         """
         n_frames = int(n_frames)
-        discard_frames = int(discard_frames)
+        discard_frames = clamp_discard_frames(discard_frames)
         if not 0 < n_frames <= self.MAX_FRAMES:
             raise ValueError(f'n_frames must be in 1..{self.MAX_FRAMES}')
-        if discard_frames < 0:
-            raise ValueError('discard_frames must be nonnegative')
         self.write(self.ADDR_N_FRAMES, n_frames)
         self.write(self.ADDR_DISCARD_FRAMES, discard_frames)
         self.write(self.ADDR_CTRL, self.AP_START)
