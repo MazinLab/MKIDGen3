@@ -35,7 +35,7 @@ def sums_to_mean_rms(sums, n):
 
 
 class IQSweepAccumulator(DefaultIP):
-    bindto = ['mazinlab:mkidgen3:iq_sweep_acc:0.1']
+    bindto = ['mazinlab:mkidgen3:iq_sweep_acc:0.2']
 
     ADDR_CTRL = 0x00           # HLS ap_ctrl_hs: start/done/idle/ready
     ADDR_N_FRAMES = 0x10

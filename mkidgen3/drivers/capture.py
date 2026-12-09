@@ -124,7 +124,7 @@ class _PLDDRPool:
 class FilterIQ(DefaultIP):
     """
     """
-    bindto = ['mazinlab:mkidgen3:filter_iq:0.1']
+    bindto = ['mazinlab:mkidgen3:filter_iq:0.3']
     ADDR_KEEP = 0x10  # 8 words
     ADDR_LASTGRP = 0x34  # 8 bits
 
@@ -193,7 +193,7 @@ class FilterIQ(DefaultIP):
 
 
 class FilterPhase(DefaultIP):
-    bindto = ['mazinlab:mkidgen3:filter_phase:0.2']
+    bindto = ['mazinlab:mkidgen3:filter_phase:0.6']
     ADDR_KEEP = 0x10  # 4 words
     ADDR_LASTGRP = 0x24  # 7 bits
 
@@ -1284,7 +1284,7 @@ class _AXIS2MM:
 
 
 class AXIS2MMIP(DefaultIP, _AXIS2MM):
-    bindto = ['xilinx.com:module_ref:axis2mm: 1.0']
+    bindto = ['xilinx.com:module_ref:axis2mm:1.0']
 
     def __init__(self, description):
         super().__init__(description=description)

@@ -10,11 +10,11 @@ except ImportError:  # off-board: importable for unit tests, unusable
 
 class AxisFIFO(DefaultIP):
     """Support for an AXI FIFO without cut-through support, could be enhanced"""
-    bindto = ['xilinx.com:ip:axi_fifo_mm_s:4.2']
+    bindto = ['xilinx.com:ip:axi_fifo_mm_s:4.3']
 
     def __init__(self, description):
         super().__init__(description=description)
-        self.length = 512
+        self.length = 1024   # C_TX_FIFO_DEPTH of the reload FIFO; informational
 
     def reset_tx_fifo(self):
         self.register_map.TDFR = 0x000000A5

@@ -1,0 +1,248 @@
+"""Check the drivers against the hardware handoff of the supported build.
+
+pynq binds a driver to a cell only when the cell's VLNV string equals one in
+the driver's ``bindto`` exactly, and a hierarchy driver only when its
+``checkhierarchy`` accepts the hierarchy. A stale version number therefore
+costs nothing at import and everything at first use: the cell comes back as a
+bare DefaultIP. This file reads the HWH of the closed BxBChan stage-2 W12
+D2-15 build and checks every ``bindto``, every hierarchy driver and every
+hierarchy path the library hard-codes against it.
+
+The HWH is confidential gateware and is not in this repository. It is looked
+for in the sibling Gen3builds checkout, or at ``$MKIDGEN3_HWH``; without it
+the whole module is skipped.
+"""
+import os
+from pathlib import Path
+from types import SimpleNamespace
+from xml.etree import ElementTree
+
+import pytest
+
+ARTIFACT = 'bxbchan_v3_w12_sf15_mfscale_flushack_d2t15_closed'
+
+
+def _find_hwh():
+    override = os.environ.get('MKIDGEN3_HWH')
+    if override:
+        return Path(override)
+    artifact = (Path(__file__).resolve().parents[2] / 'Gen3builds' / 'artifacts'
+                / ARTIFACT)
+    found = sorted(artifact.glob('*.hwh'))
+    return found[0] if found else None
+
+
+HWH = _find_hwh()
+pytestmark = pytest.mark.skipif(
+    HWH is None or not HWH.is_file(),
+    reason=f'no HWH for {ARTIFACT} (set MKIDGEN3_HWH to check another copy)')
+
+
+class Design:
+    """The parts of an HWH that pynq turns into ip_dict and hierarchy_dict."""
+
+    def __init__(self, path):
+        root = ElementTree.parse(path).getroot()
+        self.cells = {}          # 'capture/axis2mm' -> {'type', 'parameters'}
+        processor = None
+        for module in root.iter('MODULE'):
+            name = module.attrib['FULLNAME'].strip('/')
+            self.cells[name] = {
+                'type': module.attrib['VLNV'],
+                'parameters': {p.attrib['NAME']: p.attrib.get('VALUE')
+                               for p in module.iter('PARAMETER')},
+            }
+            if module.attrib['VLNV'].startswith('xilinx.com:ip:zynq_ultra_ps_e:'):
+                processor = module
+        assert processor is not None, 'no PS in the HWH'
+
+        by_instance = {}
+        for name in self.cells:
+            by_instance.setdefault(name.replace('/', '_'), []).append(name)
+        self.ip = {}             # register-mapped cells, as pynq's ip_dict
+        self.memories = {}       # memory-mapped cells, as pynq's mem_dict
+        for memrange in processor.iter('MEMRANGE'):
+            names = by_instance.get(memrange.attrib['INSTANCE'], [])
+            assert len(names) == 1, (memrange.attrib['INSTANCE'], names)
+            target = (self.memories if memrange.attrib.get('MEMTYPE') == 'MEMORY'
+                      else self.ip)
+            target[names[0]] = self.cells[names[0]]
+        self.hierarchies = self._hierarchies()
+
+    def _hierarchies(self):
+        """Same construction as pynq's HWH parser (init_hierarchy_dict)."""
+        mapped = set(self.ip) | set(self.memories)
+        names = {n.rpartition('/')[0] for n in mapped if '/' in n}
+        while True:
+            grown = names | {n.rpartition('/')[0] for n in names if '/' in n}
+            if grown == names:
+                break
+            names = grown
+        hierarchies = {n: dict(ip={}, hierarchies={}, memories={}, fullpath=n)
+                       for n in names}
+        for name, description in hierarchies.items():
+            for kind, source in (('ip', self.ip), ('memories', self.memories),
+                                 ('hierarchies', hierarchies)):
+                for path, value in source.items():
+                    parent, _, leaf = path.rpartition('/')
+                    if parent == name:
+                        description[kind][leaf] = value
+        return hierarchies
+
+    @property
+    def vlnvs(self):
+        return {cell['type'] for cell in self.cells.values()}
+
+
+@pytest.fixture(scope='module')
+def design():
+    return Design(HWH)
+
+
+# Cell -> the class pynq must hand back for it.
+EXPECTED_IP_DRIVERS = {
+    'capture/axis2mm': 'AXIS2MMIP',
+    'capture/filter_iq_0': 'FilterIQ',
+    'capture/filter_iq_1': 'FilterIQ',
+    'capture/filter_phase_0': 'FilterPhase',
+    'capture/iq_sweep_acc_0': 'IQSweepAccumulator',
+    'capture/switchboard/axis_switch_0': 'AxisSwitch',
+    'photon_pipe/phase/iq_transform_0': 'IQTransform',
+    'photon_pipe/phasematch/reload/axi_fifo_mm_s_0': 'AxisFIFO',
+    'photon_pipe/reschan/bin_to_res': 'BinToResIP',
+    'pps_synchronization/pps_synchronizer_con_0': 'PPSSync',
+    'trigger_subsystem_0': 'TriggerSubsystemV2',
+}
+
+# Hierarchy -> the driver whose checkhierarchy must claim it. Every other
+# hierarchy in the design must be claimed by none.
+EXPECTED_HIERARCHY_DRIVERS = {
+    'capture': 'CaptureHierarchy',
+    'dactable': 'DACTableURAM',
+    'photon_pipe/phasematch': 'PhasematchDriver',
+    'rfdc': 'RFDCHierarchy',
+}
+
+# VLNVs still registered by classes for hardware that is not in this build.
+# They are deleted with those classes; until then they are the only bindto
+# entries allowed to miss the HWH.
+LEGACY_VLNVS = {
+    'mazinlab:mkidgen3:dac_table_axim:1.33',
+    'mazinlab:mkidgen3:fake_trigger:0.1',
+    'mazinlab:mkidgen3:iq_gen:0.5',
+    'mazinlab:mkidgen3:photon_fifo_packetizer:0.1',
+    'mazinlab:mkidgen3:photon_maxi:0.2',
+    'mazinlab:mkidgen3:postage_filter:0.2',
+    'mazinlab:mkidgen3:postage_filter_w_interconn:0.1',
+    'mazinlab:mkidgen3:postage_maxi:0.2',
+    'mazinlab:mkidgen3:resonator_ddc_control:1.0',
+    'mazinlab:mkidgen3:resonator_dds:1.33',
+    'mazinlab:mkidgen3:switch_on_last:0.1',
+    'mazinlab:mkidgen3:trigger:0.4',
+}
+
+
+def test_every_bindto_vlnv_is_a_cell_of_the_design(board, design):
+    # Exact string comparison, as pynq does it: 'axis2mm: 1.0' with a stray
+    # space, or 'MazinLab' against 'mazinlab', binds nothing.
+    stale = sorted(set(board.pynq.ip_drivers) - design.vlnvs - LEGACY_VLNVS)
+    assert not stale, f'bindto entries that match no cell in {HWH.name}: {stale}'
+    assert not LEGACY_VLNVS & design.vlnvs
+
+
+def test_each_addressed_cell_gets_its_driver(board, design):
+    # package_vlnvs is what `import mkidgen3` alone registers, which is all
+    # the daemon does before it opens the overlay.
+    for cell, expected in EXPECTED_IP_DRIVERS.items():
+        assert cell in design.ip, f'{cell} is not register-mapped in the HWH'
+        vlnv = design.ip[cell]['type']
+        driver = board.package_vlnvs.get(vlnv)
+        assert driver is not None, (
+            f'{cell} ({vlnv}) has no driver after `import mkidgen3`')
+        assert driver.__name__ == expected, (cell, vlnv, driver.__name__)
+
+
+def test_no_driver_binds_a_cell_it_was_not_written_for(board, design):
+    bound = {cell for cell, description in design.ip.items()
+             if description['type'] in board.pynq.ip_drivers}
+    assert bound == set(EXPECTED_IP_DRIVERS)
+
+
+def test_hierarchy_drivers_claim_exactly_their_hierarchies(board, design):
+    claimed = {}
+    for name, description in design.hierarchies.items():
+        # pynq takes the first registered driver that accepts the hierarchy.
+        takers = [driver.__name__ for driver in board.package_hierarchies
+                  if driver.checkhierarchy(description)]
+        if takers:
+            claimed[name] = takers
+    assert claimed == {name: [driver] for name, driver
+                       in EXPECTED_HIERARCHY_DRIVERS.items()}
+
+
+# Paths the library reaches by attribute or by name, with where it does so.
+HARD_CODED_REGISTER_CELLS = {
+    'capture/axis2mm': 'CaptureHierarchy.axis2mm',
+    'capture/switchboard/axis_switch_0': 'CaptureHierarchy.switch',
+    'capture/filter_iq_0': "CaptureHierarchy.filter_iq['rawiq']",
+    'capture/filter_iq_1': "CaptureHierarchy.filter_iq['ddciq']",
+    'capture/filter_phase_0': "CaptureHierarchy.filter_phase['filtphase']",
+    'capture/iq_sweep_acc_0': 'CaptureHierarchy.capture_sweep_sums',
+    'photon_pipe/phasematch/reload/axi_fifo_mm_s_0': 'PhasematchDriver.fifo',
+    'photon_pipe/reschan/bin_to_res': 'overlay_helpers.set_channels',
+    'rfdc/usp_rf_data_converter_0': 'RFDCHierarchy.rfdc',
+    'Clocktree/RF_CLKGEN': 'rfdc.reset_clockwizard',
+}
+HARD_CODED_MEMORIES = {
+    'capture/ddr4_0': 'CaptureHierarchy._allocate (PL DDR4 window)',
+    'dactable/axi_bram_ctrl_0': 'DACTableURAM.replay',
+    'photon_pipe/reschan/axi_bram_ctrl_0': 'quirks.Overlay.do_threepart_ddc',
+}
+
+
+def test_hard_coded_paths_exist(design):
+    for cell, user in HARD_CODED_REGISTER_CELLS.items():
+        assert cell in design.ip, f'{cell} (used by {user}) is not in the HWH'
+    for cell, user in HARD_CODED_MEMORIES.items():
+        assert cell in design.memories, (
+            f'{cell} (used by {user}) is not a mapped memory in the HWH')
+
+
+def test_capture_hierarchy_children_are_where_the_driver_looks(design):
+    capture = design.hierarchies['capture']
+    assert {'axis2mm', 'filter_iq_0', 'filter_iq_1', 'filter_phase_0',
+            'iq_sweep_acc_0'} <= set(capture['ip'])
+    assert 'filter_iq_2' not in capture['ip']
+    assert 'filter_phase_1' not in capture['ip']
+    assert set(capture['hierarchies']) == {'switchboard'}
+    assert 'axis_switch_0' in capture['hierarchies']['switchboard']['ip']
+    assert 'ddr4_0' in capture['memories']
+
+
+def test_threepart_ddc_quirk_finds_one_bram(design):
+    # quirks.Overlay keys the DDC on a memory whose name contains both
+    # 'reschan' and 'axi_bram_ctrl', and names the result ddccontrol_<n>.
+    matches = [name for name in design.memories
+               if 'reschan' in name and 'axi_bram_ctrl' in name]
+    assert matches == ['photon_pipe/reschan/axi_bram_ctrl_0']
+
+
+def test_interrupt_controller_is_at_the_top_level(design):
+    # quirks.Overlay.interrupt_mangled only acts on a nested axi_intc.
+    controllers = [name for name in design.ip if 'axi_intc' in name]
+    assert controllers == ['axi_intc_0']
+
+
+def test_matched_filter_geometry(board, design):
+    recordfmt = board.module('mkidgen3.recordfmt')
+    description = dict(design.hierarchies['photon_pipe/phasematch'])
+    description['overlay'] = SimpleNamespace(
+        bitfile_name=str(HWH.with_suffix('.bit')))
+    taps = recordfmt.fir_taps_from_description(description)
+    assert taps == (30, 30, 15, 15)
+    assert recordfmt.fir_taps_by_quadrature(taps, 3) == {'th2': 30, 'd2': 15}
+    for tdest in range(4):
+        parameters = design.cells[
+            f'photon_pipe/phasematch/matched_filter_512x{tdest}']['parameters']
+        assert parameters['Coefficient_Sets'] == '1024'
+        assert parameters['Coefficient_Fractional_Bits'] == '0'
