@@ -23,11 +23,17 @@ class DACTableURAM(pynq.DefaultHierarchy):
         ramp.imag = ramp.real
         self.replay(ramp, fpgen=None)
 
-    def replay(self, data, fpgen=lambda x: [FP16_15(v).__index__() for v in x]):
+    def replay(self, data, fpgen=lambda x: [FP16_15(v).__index__() for v in x],
+               stop_if_needed=False):
         """
         data - an array of complex numbers, nominally 2^19 samples
         fpgen - set to a function to convert floating point numbers to integers. must work on arrays of data
         if None data will be truncated.
+        stop_if_needed - accepted and ignored. The table is a block RAM that is
+        replayed continuously and rewritten in place, so there is no running
+        state to stop first. The keyword exists because callers written for
+        the older AXI-master DAC table (overlay_helpers.play_waveform among
+        them) pass it, and without it they raised TypeError.
         """
         if fpgen == 'simple':
             data = (data * 8192).round().clip(-8192, 8191) * 4
