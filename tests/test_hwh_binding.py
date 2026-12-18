@@ -121,10 +121,31 @@ RTL_ONLY_IP_DRIVERS = {
 }
 
 
+# Register-mapped only in ETH_100G=1 overlays (qsfp-100gbe branch).
+ETH_100G_IP_DRIVERS = {
+    'capture/filter_loiq_0': 'FilterIQ',
+    'eth_100g/cmac_usplus_0': 'CMAC100G',
+    'eth_100g/eth_100g_udp_0': 'Eth100GUDP',
+    'eth_100g/eth_capture_pkt_0': 'EthCapturePkt',
+    'eth_100g/eth_photon_pkt_0': 'EthPhotonPkt',
+    'eth_100g/eth_postage_pkt_0': 'EthPostagePkt',
+    'iq_roi_select_0': 'IQROISelect',
+}
+
+
 def expected_ip_drivers(design):
     expected = dict(EXPECTED_IP_DRIVERS)
     if 'xilinx.com:module_ref:cap_upsizer:1.0' in design.vlnvs:
         expected.update(RTL_ONLY_IP_DRIVERS)
+    if 'eth_100g' in design.hierarchies:
+        expected.update(ETH_100G_IP_DRIVERS)
+    return expected
+
+
+def expected_hierarchy_drivers(design):
+    expected = dict(EXPECTED_HIERARCHY_DRIVERS)
+    if 'eth_100g' in design.hierarchies:
+        expected['eth_100g'] = 'Eth100GHierarchy'
     return expected
 
 
@@ -144,16 +165,27 @@ HLS_OR_RTL = [
     {'xilinx.com:module_ref:cap_filter_iq:1.0', 'mazinlab:mkidgen3:filter_iq:0.3'},
     {'xilinx.com:module_ref:cap_filter_phase:1.0', 'mazinlab:mkidgen3:filter_phase:0.6'},
     {'xilinx.com:module_ref:sweep_acc:1.0', 'mazinlab:mkidgen3:iq_sweep_acc:0.2'},
+    {'xilinx.com:module_ref:trigger_subsystem:1.0', 'xilinx.com:module_ref:trigger_subsystem_100g:1.0'},
 ]
 # The RTL upsizer has a drop counter. The HLS upsizer had no registers, so in
 # the older builds no cell has this type.
 RTL_ONLY = {'xilinx.com:module_ref:cap_upsizer:1.0'}
 
+# Blocks present only on ETH_100G=1 overlays (qsfp-100gbe branch).
+ETH_100G_ONLY = {
+    'xilinx.com:ip:cmac_usplus:3.1',
+    'xilinx.com:module_ref:eth_100g_udp:1.0',
+    'xilinx.com:module_ref:iq_roi_select:1.0',
+    'xilinx.com:module_ref:eth_photon_pkt:1.0',
+    'xilinx.com:module_ref:eth_postage_pkt:1.0',
+    'xilinx.com:module_ref:eth_capture_pkt:1.0',
+}
+
 
 def test_every_bindto_vlnv_is_a_cell_of_the_design(board, design):
     # Exact string comparison, as pynq does it: 'axis2mm: 1.0' with a stray
     # space, or 'MazinLab' against 'mazinlab', binds nothing.
-    stale = sorted(set(board.pynq.ip_drivers) - design.vlnvs - set().union(*HLS_OR_RTL) - RTL_ONLY)
+    stale = sorted(set(board.pynq.ip_drivers) - design.vlnvs - set().union(*HLS_OR_RTL) - RTL_ONLY - ETH_100G_ONLY)
     assert not stale, f'bindto entries that match no cell in {HWH.name}: {stale}'
     # The HLS and RTL builds are both in use until the RTL ones have passed on
     # a board. A design holds exactly one of each pair.
@@ -185,18 +217,25 @@ def test_the_registered_vlnvs_are_exactly_these(board):
         'mazinlab:mkidgen3:iq_sweep_acc:0.2': 'IQSweepAccumulator',
         'xilinx.com:ip:axi_fifo_mm_s:4.3': 'AxisFIFO',
         'xilinx.com:ip:axis_switch:1.1': 'AxisSwitch',
+        'xilinx.com:ip:cmac_usplus:3.1': 'CMAC100G',
         'xilinx.com:module_ref:axis2mm:1.0': 'AXIS2MMIP',
         'xilinx.com:module_ref:bin2res:1.0': 'BinToResIP',
         'xilinx.com:module_ref:cap_filter_iq:1.0': 'FilterIQ',
         'xilinx.com:module_ref:cap_filter_phase:1.0': 'FilterPhase',
         'xilinx.com:module_ref:cap_upsizer:1.0': 'CaptureUpsizer',
+        'xilinx.com:module_ref:eth_100g_udp:1.0': 'Eth100GUDP',
+        'xilinx.com:module_ref:eth_capture_pkt:1.0': 'EthCapturePkt',
+        'xilinx.com:module_ref:eth_photon_pkt:1.0': 'EthPhotonPkt',
+        'xilinx.com:module_ref:eth_postage_pkt:1.0': 'EthPostagePkt',
+        'xilinx.com:module_ref:iq_roi_select:1.0': 'IQROISelect',
         'xilinx.com:module_ref:iq_transform:1.0': 'IQTransform',
         'xilinx.com:module_ref:sweep_acc:1.0': 'IQSweepAccumulator',
         'xilinx.com:module_ref:trigger_subsystem:1.0': 'TriggerSubsystemV2',
+        'xilinx.com:module_ref:trigger_subsystem_100g:1.0': 'TriggerSubsystemV2',
     }
     assert board.package_vlnvs == board.pynq.ip_drivers
     assert [driver.__name__ for driver in board.pynq.hierarchy_drivers] == [
-        'CaptureHierarchy', 'DACTableURAM', 'PhasematchDriver', 'RFDCHierarchy']
+        'CaptureHierarchy', 'DACTableURAM', 'PhasematchDriver', 'RFDCHierarchy', 'Eth100GHierarchy']
 
 
 def test_no_driver_binds_a_cell_it_was_not_written_for(board, design):
@@ -214,7 +253,7 @@ def test_hierarchy_drivers_claim_exactly_their_hierarchies(board, design):
         if takers:
             claimed[name] = takers
     assert claimed == {name: [driver] for name, driver
-                       in EXPECTED_HIERARCHY_DRIVERS.items()}
+                       in expected_hierarchy_drivers(design).items()}
 
 
 # Paths the library reaches by attribute or by name, with where it does so.
@@ -238,22 +277,33 @@ HARD_CODED_MEMORIES = {
 
 
 def test_hard_coded_paths_exist(design):
+    is_eth_100g = 'eth_100g' in design.hierarchies
     for cell, user in HARD_CODED_REGISTER_CELLS.items():
         assert cell in design.ip, f'{cell} (used by {user}) is not in the HWH'
     for cell, user in HARD_CODED_MEMORIES.items():
+        if is_eth_100g and cell == 'capture/ddr4_0':
+            assert cell not in design.memories, 'PL DDR4 must be absent in ETH_100G=1 builds'
+            continue
         assert cell in design.memories, (
             f'{cell} (used by {user}) is not a mapped memory in the HWH')
 
 
 def test_capture_hierarchy_children_are_where_the_driver_looks(design):
+    is_eth_100g = 'eth_100g' in design.hierarchies
     capture = design.hierarchies['capture']
-    assert {'axis2mm', 'filter_iq_0', 'filter_iq_1', 'filter_phase_0',
-            'iq_sweep_acc_0'} <= set(capture['ip'])
+    expected_ips = {'axis2mm', 'filter_iq_0', 'filter_iq_1', 'filter_phase_0',
+                    'iq_sweep_acc_0'}
+    if is_eth_100g:
+        expected_ips.add('filter_loiq_0')
+    assert expected_ips <= set(capture['ip'])
     assert 'filter_iq_2' not in capture['ip']
     assert 'filter_phase_1' not in capture['ip']
     assert set(capture['hierarchies']) == {'switchboard'}
     assert 'axis_switch_0' in capture['hierarchies']['switchboard']['ip']
-    assert 'ddr4_0' in capture['memories']
+    if is_eth_100g:
+        assert 'ddr4_0' not in capture['memories']
+    else:
+        assert 'ddr4_0' in capture['memories']
 
 
 def test_threepart_ddc_quirk_finds_one_bram(design):

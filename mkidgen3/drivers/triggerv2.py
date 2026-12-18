@@ -579,19 +579,33 @@ class TriggerSubsystemV2(DefaultIP):
     get a thin instance you can poke with read()/write() directly.
     """
 
-    bindto = ['xilinx.com:module_ref:trigger_subsystem:1.0']
+    bindto = [
+        'xilinx.com:module_ref:trigger_subsystem:1.0',
+        'xilinx.com:module_ref:trigger_subsystem_100g:1.0',
+    ]
 
     N_CHANNELS = 2048
     EVENT_BYTES = 16
 
     def __init__(self, description):
         super().__init__(description=description)
+        ip_type = str((description or {}).get('type', '')) if isinstance(description, dict) else ''
+        self._is_eth_100g = 'trigger_subsystem_100g' in ip_type
         self._init_state()
+
+    @property
+    def is_eth_100g(self):
+        """True on ETH_100G=1 overlays where photons and postage stream over 100GbE."""
+        return bool(getattr(self, '_is_eth_100g', False))
 
     def _init_state(self):
         """Driver-side state, separated from DefaultIP construction."""
-        self.trigger_dma = _HuskyDMA(self, _Reg.TRIG_DMA)
-        self.postage_dma = _HuskyDMA(self, _Reg.POSTAGE_DMA)
+        if self.is_eth_100g:
+            self.trigger_dma = None
+            self.postage_dma = None
+        else:
+            self.trigger_dma = _HuskyDMA(self, _Reg.TRIG_DMA)
+            self.postage_dma = _HuskyDMA(self, _Reg.POSTAGE_DMA)
         # Buffers whose DMA addresses are still queued in the gateware after
         # a timed-out capture (the capture methods do not flush, so they are
         # not retired). Oldest first; entries are (pynq_buffer,
@@ -599,12 +613,17 @@ class TriggerSubsystemV2(DefaultIP):
         # chunks/stamps. gen3d reads and writes this list.
         self._inflight = []
         self._postage_inflight = None
+        self._postage_100g_active = {}
+        self._postage_100g_lanes = set()
+        self._postage_100g_prev_stamper = None
+        self._in_postage_100g_update = False
         # Shadow of the last programmed per-channel trigger config, so
-        # capture_postage can toggle the postage flag without callers
-        # restating threshold/holdoff.
+        # capture_postage / enable_postage_100g can toggle postage without
+        # losing prior threshold/holdoff/enable or allowing stray postage bins.
         self._thr_shadow = np.zeros(self.N_CHANNELS, np.int32)
         self._hold_shadow = np.zeros(self.N_CHANNELS, np.int32)
         self._en_shadow = np.zeros(self.N_CHANNELS, bool)
+        self._postage_shadow = np.zeros(self.N_CHANNELS, bool)
         self._shadow_valid = np.zeros(self.N_CHANNELS, bool)
         # The config field (bits [37:1] of TriggerControl) of the last
         # channel this object programmed, or None before the first. The
@@ -704,9 +723,19 @@ class TriggerSubsystemV2(DefaultIP):
         holdoff in visit cycles (0-255). A visit is 2 us; use
         us_to_holdoff(us) to convert."""
         b = int(bin) & 0x7ff
+        if not hasattr(self, '_postage_shadow'):
+            self._postage_shadow = np.zeros(self.N_CHANNELS, bool)
+        if (self.is_eth_100g and getattr(self, '_postage_100g_active', None)
+                and not getattr(self, '_in_postage_100g_update', False)
+                and bool(postage) != bool(self._postage_shadow[b])):
+            raise RuntimeError(
+                f'Cannot mutate postage flag on bin {b} while 100GbE postage is active; '
+                'call disable_postage_100g() or enable_postage_100g() to change postage membership.'
+            )
         self._thr_shadow[b] = int(threshold)
         self._hold_shadow[b] = int(holdoff)
         self._en_shadow[b] = bool(enabled)
+        self._postage_shadow[b] = bool(postage)
         self._shadow_valid[b] = True
         cw = (int(bin) & 0x7ff) \
             | ((int(threshold) & 0xffff) << 11) \
@@ -742,6 +771,16 @@ class TriggerSubsystemV2(DefaultIP):
             raise ValueError(f'need {self.N_CHANNELS} thresholds and holdoffs')
         en = np.broadcast_to(np.asarray(enabled, dtype=bool), (self.N_CHANNELS,))
         pset = set(int(p) for p in postage_channels)
+        if (self.is_eth_100g and getattr(self, '_postage_100g_active', None)
+                and not getattr(self, '_in_postage_100g_update', False)):
+            if not hasattr(self, '_postage_shadow'):
+                self._postage_shadow = np.zeros(self.N_CHANNELS, bool)
+            cur_pset = set(int(c) for c in np.flatnonzero(self._postage_shadow))
+            if pset != cur_pset:
+                raise RuntimeError(
+                    'Cannot mutate postage channel membership in configure() while 100GbE postage is active; '
+                    'call disable_postage_100g() or enable_postage_100g() first.'
+                )
         for b in range(self.N_CHANNELS):
             self.configure_channel(b, thresholds[b], holdoffs[b],
                                    postage=b in pset, enabled=bool(en[b]))
@@ -973,6 +1012,10 @@ class TriggerSubsystemV2(DefaultIP):
         logged. On timeout the last header in headers is read at recovery
         time and timestamps the partial chunk.
         """
+        if self.is_eth_100g:
+            raise RuntimeError(
+                'This overlay uses trigger_subsystem_100g (no PS trigger DMA); '
+                'configure channels/valves here and receive photons via 100GbE UDP.')
         if not _PYNQ:
             raise RuntimeError('pynq not available')
         if partial not in ('raise', 'return'):
@@ -1086,7 +1129,8 @@ class TriggerSubsystemV2(DefaultIP):
         w0 = self.read(_Reg.POSTAGE_CONTROL * 4)
         w1 = self.read((_Reg.POSTAGE_CONTROL + 1) * 4)
         v = (w0 & 0xffffffff) | ((w1 & 0xffffffff) << 32)
-        return dict(dropped=(v >> 12) & 0xffff, fault=(v >> 28) & 0xffff,
+        counts = tuple((w0 >> (3 * i)) & 0x7 for i in range(4))
+        return dict(counts=counts, dropped=(v >> 12) & 0xffff, fault=(v >> 28) & 0xffff,
                     flushed=(v >> 44) & 0xf)
 
     def capture_postage(self, bins, n_stamps=16, timeout=10.0,
@@ -1126,6 +1170,10 @@ class TriggerSubsystemV2(DefaultIP):
         A partially filled buffer stays queued in the gateware (this method
         does not flush) and resumes on the next capture_postage call.
         """
+        if self.is_eth_100g:
+            raise RuntimeError(
+                'This overlay uses trigger_subsystem_100g (no PS postage DMA); '
+                'use enable_postage_100g() and receive labeled stamps via 100GbE UDP.')
         if not _PYNQ:
             raise RuntimeError('pynq not available')
         if partial not in ('raise', 'return'):
@@ -1243,3 +1291,195 @@ class TriggerSubsystemV2(DefaultIP):
                     f'postage capture: {landed}/{n_stamps} stamps landed',
                     stamps=stamps)
         return stamps
+
+    def enable_postage_100g(self, bins, threshold=None, holdoff=None):
+        """Enable labeled postage stamp streaming over 100GbE (ETH_100G=1).
+
+        Up to 4 channels per lane (8 total across lanes 0 and 1) can stream
+        simultaneously because ``trigger_subsystem_100g`` + ``eth_postage_pkt``
+        embed each stamp's ``bin``, ``cycle``, and ``read`` tag in the UDP header.
+        Any previously active 100GbE postage selection is stopped and flushed
+        first so lane counts and channel flags cannot mix across selections.
+        """
+        if not self.is_eth_100g:
+            raise RuntimeError(
+                'enable_postage_100g() requires a trigger_subsystem_100g overlay; '
+                'use capture_postage() on legacy DMA overlays.')
+        bins = [int(bins)] if np.isscalar(bins) else [int(b) for b in bins]
+        if not bins or len(set(bins)) != len(bins):
+            raise ValueError('bins must be a non-empty set of distinct channels')
+        lanes = {}
+        for b in bins:
+            if not 0 <= b < self.N_CHANNELS:
+                raise ValueError(f'bin {b} out of range')
+            lanes.setdefault(trigger_lane(b), []).append(b)
+        if any(len(v) > POSTAGE_MAX_PER_LANE for v in lanes.values()):
+            raise ValueError(f'at most {POSTAGE_MAX_PER_LANE} postage bins '
+                             f'per lane (lane = bin % {TRIGGER_LANES})')
+
+        if not hasattr(self, '_postage_shadow'):
+            self._postage_shadow = np.zeros(self.N_CHANNELS, bool)
+
+        if getattr(self, '_postage_100g_active', None):
+            self.disable_postage_100g()
+
+        # Stop and flush any already-running hardware lane or previously timed-out
+        # pending flush unconditionally before reconfiguring postage channels or
+        # programming new lane counts (H13). On a fresh board (counts==0 and no
+        # pending flushes), running_lanes is empty so no wait occurs.
+        pre_status = self._postage_status()
+        running_lanes = {
+            lane for lane in range(TRIGGER_LANES)
+            if pre_status['counts'][lane] > 0
+        } | set(getattr(self, '_postage_100g_flushing_lanes', ()))
+        if running_lanes:
+            self._postage_control_write({})
+            self._postage_100g_flushing_lanes = set(running_lanes)
+            mask = 0
+            for lane in running_lanes:
+                mask |= 1 << lane
+            deadline = time.monotonic() + 1.0
+            status = self._postage_status()
+            while (status['flushed'] & mask) != mask and time.monotonic() < deadline:
+                time.sleep(0.001)
+                status = self._postage_status()
+            if (status['flushed'] & mask) != mask:
+                raise RuntimeError(
+                    f'100GbE postage engines did not flush before enabling postage '
+                    f'(flushed={status["flushed"]:#x}, expected mask {mask:#x})')
+            self._postage_100g_flushing_lanes = set()
+
+        # Reconcile any stray channels programmed with postage=True through
+        # configure_channel()/configure() so hardware lane counts strictly match
+        # the channels emitting postage visits (H4).
+        stray_bins = [int(c) for c in np.flatnonzero(self._postage_shadow) if int(c) not in bins]
+        if stray_bins:
+            self._in_postage_100g_update = True
+            try:
+                for c in stray_bins:
+                    self.configure_channel(
+                        c, int(self._thr_shadow[c]), int(self._hold_shadow[c]),
+                        postage=False, enabled=bool(self._en_shadow[c]),
+                    )
+            finally:
+                self._in_postage_100g_update = False
+
+        def _per_bin(val, name, shadow):
+            if val is None:
+                missing = [b for b in bins if not self._shadow_valid[b]]
+                if missing:
+                    raise ValueError(f'{name} not given and channel(s) '
+                                     f'{missing} were never configured')
+                return {b: int(shadow[b]) for b in bins}
+            if np.isscalar(val):
+                return {b: int(val) for b in bins}
+            val = [int(v) for v in val]
+            if len(val) != len(bins):
+                raise ValueError(f'{name} must be scalar or one per bin')
+            return dict(zip(bins, val))
+
+        thr = _per_bin(threshold, 'threshold', self._thr_shadow)
+        hold = _per_bin(holdoff, 'holdoff', self._hold_shadow)
+        # Snapshot complete per-channel state before applying overrides; unconfigured
+        # channels use the gateware config-RAM reset defaults (0, 0, False) (M6).
+        orig_cfg = {}
+        for b in bins:
+            if self._shadow_valid[b]:
+                orig_cfg[b] = (
+                    int(self._thr_shadow[b]),
+                    int(self._hold_shadow[b]),
+                    bool(self._en_shadow[b]),
+                    True,
+                )
+            else:
+                orig_cfg[b] = (0, 0, False, False)
+
+        self._postage_100g_prev_stamper = self.valve_status['stamper']
+        self._postage_100g_active = orig_cfg
+        self._postage_100g_lanes = set(lanes.keys())
+
+        self.set_valves(stamper=ValvePosition.OPEN)
+        self._in_postage_100g_update = True
+        try:
+            for b in bins:
+                self.configure_channel(b, thr[b], hold[b], postage=True, enabled=True)
+        finally:
+            self._in_postage_100g_update = False
+        self._postage_control_write({l: len(v) for l, v in lanes.items()})
+        return {l: list(v) for l, v in lanes.items()}
+
+    def disable_postage_100g(self, bins=None, timeout=1.0):
+        """Stop 100GbE postage stamp engines, wait for lane flush, and restore channel flags.
+
+        If ``bins`` is a subset of currently active postage bins, stops and
+        flushes active lanes, restores the specified bins, and reprograms the
+        hardware lane counts for the remaining active bins so channel assignment
+        stays consistent. Raises ``RuntimeError`` if active lanes fail to flush.
+        """
+        if not self.is_eth_100g:
+            raise RuntimeError(
+                'disable_postage_100g() requires a trigger_subsystem_100g overlay.')
+        pre_status = self._postage_status()
+        self._postage_control_write({})
+        hw_running = {
+            lane for lane in range(TRIGGER_LANES)
+            if pre_status['counts'][lane] > 0
+        }
+        # Preserve any lanes whose previous stop timed out awaiting `flushed` so
+        # retrying disable_postage_100g() after CSR count reads 0 still enforces flush (H13).
+        active_lanes = (
+            set(getattr(self, '_postage_100g_lanes', ()))
+            | set(getattr(self, '_postage_100g_flushing_lanes', ()))
+            | hw_running
+        )
+        if active_lanes:
+            self._postage_100g_flushing_lanes = set(active_lanes)
+            mask = 0
+            for lane in active_lanes:
+                mask |= 1 << lane
+            deadline = time.monotonic() + float(timeout)
+            status = self._postage_status()
+            while (status['flushed'] & mask) != mask and time.monotonic() < deadline:
+                time.sleep(0.001)
+                status = self._postage_status()
+            if (status['flushed'] & mask) != mask:
+                raise RuntimeError(
+                    f'100GbE postage engines did not flush within {timeout:.2f} s '
+                    f'(flushed={status["flushed"]:#x}, expected mask {mask:#x})')
+            self._postage_100g_flushing_lanes = set()
+
+        active_map = dict(getattr(self, '_postage_100g_active', {}))
+        restore_bins = list(active_map.keys()) if bins is None else (
+            [int(bins)] if np.isscalar(bins) else [int(b) for b in bins]
+        )
+        self._in_postage_100g_update = True
+        try:
+            for b in restore_bins:
+                if b in active_map:
+                    orig_thr, orig_hold, orig_en, orig_valid = active_map[b]
+                    self.configure_channel(
+                        b, orig_thr, orig_hold, postage=False, enabled=orig_en,
+                    )
+                    self._shadow_valid[b] = orig_valid
+                elif self._shadow_valid[b]:
+                    self.configure_channel(
+                        b, int(self._thr_shadow[b]), int(self._hold_shadow[b]),
+                        postage=False, enabled=bool(self._en_shadow[b]),
+                    )
+                active_map.pop(b, None)
+        finally:
+            self._in_postage_100g_update = False
+
+        if active_map:
+            rem_lanes = {}
+            for b in active_map:
+                rem_lanes.setdefault(trigger_lane(b), []).append(b)
+            self._postage_100g_active = active_map
+            self._postage_100g_lanes = set(rem_lanes.keys())
+            self._postage_control_write({l: len(v) for l, v in rem_lanes.items()})
+        else:
+            if getattr(self, '_postage_100g_prev_stamper', None) is not None:
+                self.set_valves(stamper=self._postage_100g_prev_stamper)
+            self._postage_100g_active = {}
+            self._postage_100g_lanes = set()
+            self._postage_100g_prev_stamper = None

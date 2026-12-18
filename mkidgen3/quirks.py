@@ -75,3 +75,11 @@ class Overlay(Quirk):
             self.do_interrupt_mangled()
         if self.threepart_ddc:
             self.do_threepart_ddc()
+        cap = getattr(self._ol, 'capture', None)
+        if cap is not None:
+            eth_h = getattr(self._ol, 'eth_100g', None)
+            if eth_h is not None and hasattr(eth_h, 'eth_capture_pkt_0') and hasattr(cap, 'attach_eth_capture'):
+                cap.attach_eth_capture(eth_h.eth_capture_pkt_0)
+            tg = getattr(self._ol, 'axi_gpio_tapgate', None)
+            if tg is not None and hasattr(cap, 'attach_tapgate'):
+                cap.attach_tapgate(tg)

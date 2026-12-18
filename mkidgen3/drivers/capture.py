@@ -3,6 +3,7 @@ import pynq.buffer as buffer
 from pynq import allocate, DefaultIP, DefaultHierarchy
 import time
 import asyncio
+import threading
 from logging import getLogger
 from typing import Iterable
 
@@ -386,16 +387,35 @@ class CaptureHierarchy(DefaultHierarchy):
         # None on builds with the HLS upsizer, which has no registers.
         self.upsizer = getattr(self.switchboard, 'capture_upsizer_0', None)
         self._armed_source = None
+        # True when PL DDR4 (capture/ddr4_0) is present; False on NODDR / ETH_100G
+        # builds where axis2mm writes to PS DDR via HP0.
+        self.has_pl_ddr = getattr(self, 'ddr4_0', None) is not None
+        self.has_eth_100g = getattr(self, 'filter_loiq_0', None) is not None
+        self._eth_capture = None
         # Keyed by tap name and by index, as they always have been.
-        self.filter_iq = {0: self.filter_iq_0, 1: self.filter_iq_1,
-                          'rawiq': self.filter_iq_0, 'ddciq': self.filter_iq_1}
-        self.filter_phase = {0: self.filter_phase_0,
-                             'filtphase': self.filter_phase_0}
+        self.filter_iq = {}
+        if getattr(self, 'filter_iq_0', None) is not None:
+            self.filter_iq[0] = self.filter_iq_0
+            self.filter_iq['rawiq'] = self.filter_iq_0
+        if getattr(self, 'filter_iq_1', None) is not None:
+            self.filter_iq[1] = self.filter_iq_1
+            self.filter_iq['ddciq'] = self.filter_iq_1
+        if getattr(self, 'filter_loiq_0', None) is not None:
+            self.filter_iq[2] = self.filter_loiq_0
+            self.filter_iq['loiq'] = self.filter_loiq_0
+            self.IQ_MAP = dict(self.IQ_MAP, loiq=2)
+            self.SOURCE_MAP = dict(self.SOURCE_MAP, loiq=5)
+        self.filter_phase = {}
+        if getattr(self, 'filter_phase_0', None) is not None:
+            self.filter_phase[0] = self.filter_phase_0
+            self.filter_phase['filtphase'] = self.filter_phase_0
 
         # The self-managed PL DDR4 window pool, built on first use if zocl
         # ignores the bank index and target= allocation lands in PS CMA.
         self._pl_ddr_pool = None
         self._zocl_bank_warned = False
+        self._route_lock = threading.RLock()
+        self._tapgate = None
 
     @staticmethod
     def checkhierarchy(description):
@@ -422,6 +442,8 @@ class CaptureHierarchy(DefaultHierarchy):
         used, and if the BO comes back with a PS-CMA address the
         self-managed window pool takes over.
         """
+        if not getattr(self, 'has_pl_ddr', True):
+            return allocate(shape, dtype=dtype, cacheable=cacheable)
         target = getattr(self, 'ddr4_0', None)
         base, size = self._pl_window()
         buf = allocate(shape, dtype=dtype, target=target,
@@ -451,12 +473,21 @@ class CaptureHierarchy(DefaultHierarchy):
         """
         why = arm_fault(addr, nbytes, buffer_nbytes)
         if why is None:
-            base, size = self._pl_window()
             a, nb = int(addr), int(nbytes)
-            if not (base <= a and a + nb <= base + size):
-                why = (f'{nb} B at {a:#x} is outside the PL DDR4 window '
-                       f'[{base:#x}, {base + size:#x}); arming axis2mm with '
-                       'it would DECERR with no visible symptom')
+            if getattr(self, 'has_pl_ddr', True):
+                base, size = self._pl_window()
+                if not (base <= a and a + nb <= base + size):
+                    why = (f'{nb} B at {a:#x} is outside the PL DDR4 window '
+                           f'[{base:#x}, {base + size:#x}); arming axis2mm with '
+                           'it would DECERR with no visible symptom')
+            else:
+                # HP0 PS DDR decoded windows: low 2 GiB and high 32 GiB
+                in_low = (0 <= a and a + nb <= 0x8000_0000)
+                in_high = (0x8_0000_0000 <= a and a + nb <= 0x10_0000_0000)
+                if not (in_low or in_high):
+                    why = (f'{nb} B at {a:#x} is outside PS HP0 DDR windows '
+                           '[0x0, 0x80000000) and [0x800000000, 0x1000000000); '
+                           'arming axis2mm with it would DECERR')
         if why is not None:
             raise RuntimeError(why)
 
@@ -503,31 +534,147 @@ class CaptureHierarchy(DefaultHierarchy):
         finally:
             self._release(buffer, writing[0], f'{nbytes} B fifo flush', abort_timeout)
 
+    GATED_TAPS = frozenset({'adc', 'rawiq', 'ddciq', 'filtphase', 'iqsweep'})
+
+    def _get_route_lock(self):
+        lock = getattr(self, '_route_lock', None)
+        if lock is None:
+            lock = threading.RLock()
+            self._route_lock = lock
+        return lock
+
+    def attach_eth_capture(self, eth_capture) -> None:
+        """Bind an ``EthCapturePkt`` driver so switch changes guard active 100GbE captures."""
+        self._eth_capture = eth_capture
+
+    def attach_tapgate(self, tapgate) -> None:
+        """Bind ``axi_gpio_tapgate`` so gated engineering taps verify/unfreeze ``tap_aclken``."""
+        self._tapgate = tapgate
+
+    def _resolve_eth_capture(self, eth_capture=None):
+        if eth_capture is not None:
+            return eth_capture
+        cap = getattr(self, '_eth_capture', None)
+        if cap is not None:
+            return cap
+        dev = getattr(self, 'device', None)
+        from .eth100g import get_bound_eth_capture
+        cap = get_bound_eth_capture(dev)
+        if cap is not None:
+            return cap
+        # Resolve from active overlay/bitstream if attached to device
+        ol = getattr(dev, 'active_bitstream', None)
+        eth_h = getattr(ol, 'eth_100g', None)
+        if eth_h is not None and hasattr(eth_h, 'eth_capture_pkt_0'):
+            return eth_h.eth_capture_pkt_0
+        return None
+
+    def _resolve_tapgate(self, tapgate=None):
+        if tapgate is not None:
+            return tapgate
+        tg = getattr(self, '_tapgate', None)
+        if tg is not None:
+            return tg
+        dev = getattr(self, 'device', None)
+        tg = getattr(dev, 'axi_gpio_tapgate', None)
+        if tg is not None:
+            return tg
+        ol = getattr(dev, 'active_bitstream', None)
+        tg = getattr(ol, 'axi_gpio_tapgate', None)
+        if tg is not None:
+            return tg
+        # Direct PYNQ fallback: map axi_gpio_tapgate from device.parser.ip_dict
+        ip_dict = getattr(getattr(dev, 'parser', None), 'ip_dict', None)
+        if isinstance(ip_dict, dict) and 'axi_gpio_tapgate' in ip_dict:
+            entry = ip_dict['axi_gpio_tapgate']
+            try:
+                from pynq import MMIO
+                tg = MMIO(entry['phys_addr'], entry['addr_range'], device=dev)
+                self._tapgate = tg
+                return tg
+            except Exception:
+                return None
+        return None
+
+    def _ensure_eth_capture_idle(self, eth_capture=None) -> None:
+        if not getattr(self, 'has_eth_100g', False) and eth_capture is None and getattr(self, '_eth_capture', None) is None:
+            return
+        cap = self._resolve_eth_capture(eth_capture=eth_capture)
+        if cap is not None and cap.is_busy():
+            raise RuntimeError(
+                f'Cannot switch capture source or filter while 100GbE capture is active ({cap.status()}); '
+                'call eth_capture_pkt_0.stop() or wait_done() first'
+            )
+
+    def _ensure_axis2mm_idle(self) -> None:
+        axis2mm = getattr(self, 'axis2mm', None)
+        if axis2mm is not None and not axis2mm.ready:
+            raise RuntimeError(
+                'Cannot modify capture switch or filter while PS axis2mm DMA capture is active or not ready; '
+                'wait for completion or abort axis2mm first'
+            )
+
+    def _ensure_capture_idle(self, eth_capture=None) -> None:
+        self._ensure_eth_capture_idle(eth_capture=eth_capture)
+        self._ensure_axis2mm_idle()
+
+    def _ensure_tapgate_enabled(self, source: str, tapgate=None, enable_tapgate: bool = True) -> None:
+        if source not in self.GATED_TAPS:
+            return
+        tg = self._resolve_tapgate(tapgate=tapgate)
+        if tg is None:
+            return
+        if hasattr(tg, 'read'):
+            gate_on = bool(tg.read(0) & 0x1)
+        elif hasattr(tg, 'enabled'):
+            gate_on = bool(tg.enabled)
+        else:
+            return
+        if not gate_on:
+            if not enable_tapgate:
+                raise RuntimeError(
+                    f'Engineering tap gate (axi_gpio_tapgate) is disabled; cannot arm gated source {source!r}'
+                )
+            if hasattr(tg, 'write'):
+                tg.write(0, 1)
+            else:
+                tg.enabled = True
+            # Allow xpm_cdc_tapgate + local tapgate_*_ff repeaters to settle (>> 1 us)
+            time.sleep(0.0001)
+
     def looping_capture(self, source: str, n: int, buffers: buffer.PynqBuffer, callback):
         getLogger(__name__).warning('Looping capture untested, exercise case')
-        if self.switch is not None:
-            self.switch.set_driver(slave=self.SOURCE_MAP[source], commit=True)
+        if not getattr(self, 'has_pl_ddr', True) and source != 'iqsweep':
+            raise CaptureNotSupported(
+                f'Continuous PS-DDR looping capture of {source!r} is unsupported without PL DDR4; '
+                'use 100GbE streaming via select_100g_tap() + eth_100g.eth_capture_pkt_0.start_continuous()'
+            )
         if n % 64:
             raise ValueError('Can only capture in multiples of 64 bytes')
-        if not self.axis2mm.ready:
-            raise IOError("capture core not ready, this shouldn't happen."
-                          " Try calling .axis2mm.abort() followed by .axis2mm.clear_error()"
-                          " then try a small throwaway capture (data order may not be aligned in the first capture "
-                          "after a reset).")
+        with self._get_route_lock():
+            self._ensure_eth_capture_idle()
+            self._ensure_tapgate_enabled(source)
+            if not self.axis2mm.ready:
+                raise IOError("capture core not ready, this shouldn't happen."
+                              " Try calling .axis2mm.abort() followed by .axis2mm.clear_error()"
+                              " then try a small throwaway capture (data order may not be aligned in the first capture "
+                              "after a reset).")
+            if self.switch is not None:
+                self.switch.set_driver(slave=self.SOURCE_MAP[source], commit=True)
+                self._committed_route = self.SOURCE_MAP[source]
 
-        # Every buffer in the rotation gets armed sooner or later, so check
-        # them all before the first one starts rather than discovering the bad
-        # one mid-loop with the DMA already running.
-        for j, b in enumerate(buffers):
-            why = arm_fault(b.device_address, n, b.nbytes)
-            if why is not None:
-                raise RuntimeError(f'looping_capture buffer {j}: {why}')
+            # Every buffer in the rotation gets armed sooner or later, so validate
+            # alignment, length, and memory window before arming the first transfer.
+            for j, b in enumerate(buffers):
+                try:
+                    self._check_arm(b.device_address, n, b.nbytes)
+                except RuntimeError as exc:
+                    raise RuntimeError(f'looping_capture buffer {j}: {exc}') from exc
 
-        i = 0
-        self._check_arm(buffers[0].device_address, n, buffers[0].nbytes)
-        self.axis2mm.addr = buffers[0].device_address
-        self.axis2mm.len = n
-        self.axis2mm.start(continuous=True, increment=True)
+            i = 0
+            self.axis2mm.addr = buffers[0].device_address
+            self.axis2mm.len = n
+            self.axis2mm.start(continuous=True, increment=True)
 
         while not self.terminate_looped_capture:
             self.wait()
@@ -543,18 +690,106 @@ class CaptureHierarchy(DefaultHierarchy):
                 self.axis2mm.len = n
         self.abort()
 
-    def _select_source(self, source):
+    def select_100g_tap(
+        self,
+        source: str,
+        groups='all',
+        eth_capture=None,
+        tapgate=None,
+        enable_tapgate: bool = True,
+    ) -> int:
+        """Configure optional IQ/phase filter and route the capture switch for 100GbE streaming.
+
+        Returns the 4-bit ``tap_id`` matching ``SOURCE_MAP[source]`` to pass to
+        ``eth_100g.eth_capture_pkt_0.arm_finite()`` / ``start_continuous()``.
+        ``groups`` defaults to ``'all'`` for IQ/phase taps so a freshly reset
+        RTL filter does not stall capture with an empty keep mask. For gated
+        engineering taps (``adc``, ``rawiq``, ``ddciq``, ``filtphase``, ``iqsweep``),
+        verifies or enables ``axi_gpio_tapgate`` when bound (M5); the ungated
+        ``loiq`` tap leaves the engineering gate untouched.
+        """
+        if not getattr(self, 'has_eth_100g', False):
+            raise CaptureNotSupported(
+                'select_100g_tap() requires an ETH_100G=1 overlay with 100GbE capture hardware'
+            )
+        if source not in self.SOURCE_MAP:
+            raise ValueError(f'Unknown capture source {source!r}; valid: {sorted(self.SOURCE_MAP)}')
+        if source in self.IQ_MAP and source not in self.filter_iq:
+            raise CaptureNotSupported(f'IQ tap {source!r} is not present in this overlay')
+        if source in self.PHASE_MAP and source not in self.filter_phase:
+            raise CaptureNotSupported(f'Phase tap {source!r} is not present in this overlay')
+        with self._get_route_lock():
+            self._ensure_capture_idle(eth_capture=eth_capture)
+            if eth_capture is not None:
+                self._eth_capture = eth_capture
+            if tapgate is not None:
+                self._tapgate = tapgate
+            self._ensure_tapgate_enabled(source, tapgate=tapgate, enable_tapgate=enable_tapgate)
+            if groups is not None:
+                if source in self.filter_iq:
+                    self.filter_iq[source].keep = groups
+                elif source in self.filter_phase:
+                    self.filter_phase[source].keep = groups
+            self._select_source(source, eth_capture=eth_capture)
+            return int(self.SOURCE_MAP[source])
+
+    def arm_100g_capture(
+        self,
+        source: str,
+        target_beats=None,
+        capture_id: int = 0,
+        groups='all',
+        beats_per_pkt: int = 128,
+        feedline_id=None,
+        align_tlast: bool = True,
+        continuous: bool = False,
+        eth_capture=None,
+        tapgate=None,
+        enable_tapgate: bool = True,
+    ) -> int:
+        """Atomically select a 100GbE tap/filter and arm ``eth_capture_pkt`` under the route lock (H7)."""
+        cap = self._resolve_eth_capture(eth_capture=eth_capture)
+        if cap is None:
+            raise RuntimeError('No EthCapturePkt driver is bound; call attach_eth_capture() or pass eth_capture=')
+        with self._get_route_lock():
+            # Remember explicitly passed capture driver so subsequent keep_channels() /
+            # _select_source() calls always guard this active acquisition (H14).
+            self._eth_capture = cap
+            tap_id = self.select_100g_tap(
+                source, groups=groups, eth_capture=cap,
+                tapgate=tapgate, enable_tapgate=enable_tapgate,
+            )
+            if continuous:
+                cap.start_continuous(
+                    capture_id=capture_id, tap_id=tap_id,
+                    beats_per_pkt=beats_per_pkt, feedline_id=feedline_id,
+                    align_tlast=align_tlast,
+                )
+            else:
+                if target_beats is None:
+                    raise ValueError('target_beats is required when continuous=False')
+                cap.arm_finite(
+                    target_beats=target_beats, capture_id=capture_id, tap_id=tap_id,
+                    beats_per_pkt=beats_per_pkt, feedline_id=feedline_id,
+                    align_tlast=align_tlast,
+                )
+            return tap_id
+
+    def _select_source(self, source, eth_capture=None):
         """Route the capture switch to source, if it is not there already."""
-        if self.switch is not None:
-            slave = self.SOURCE_MAP[source]
-            # Re-committing an unchanged route resets the switch mid-stream,
-            # and the retained-beat investigation (2026-08-11) suspects that
-            # reset of inserting the spurious head beat that shifts every
-            # sweep burst by one beat (the calibrated lag-2). Commit only on
-            # a real route change; a change still gets the reset it needs.
-            if getattr(self, '_committed_route', None) != slave:
-                self.switch.set_driver(slave=slave, commit=True)
-                self._committed_route = slave
+        with self._get_route_lock():
+            self._ensure_eth_capture_idle(eth_capture=eth_capture)
+            if self.switch is not None:
+                slave = self.SOURCE_MAP[source]
+                # Re-committing an unchanged route resets the switch mid-stream,
+                # and the retained-beat investigation (2026-08-11) suspects that
+                # reset of inserting the spurious head beat that shifts every
+                # sweep burst by one beat (the calibrated lag-2). Commit only on
+                # a real route change; a change still gets the reset it needs.
+                if getattr(self, '_committed_route', None) != slave:
+                    self._ensure_axis2mm_idle()
+                    self.switch.set_driver(slave=slave, commit=True)
+                    self._committed_route = slave
 
     def _frame_sweep_stream(self, acc, timeout=0.25):
         """Put the idle DMA back on a packet boundary before a sweep burst.
@@ -668,16 +903,18 @@ class CaptureHierarchy(DefaultHierarchy):
             'never filled. decode_error means the armed address is outside '
             "what this build's capture master decodes.")
 
-    def keep_channels(self, tap, channels):
+    def keep_channels(self, tap, channels, eth_capture=None):
         if isinstance(channels, str):
             if channels.lower() == 'all':
                 channels = list(range(N_CHANNELS))
             else:
                 raise ValueError(f'Invalid channel type: {channels}')
-        if tap in self.IQ_MAP:
-            return self.filter_iq[tap].keep_channels(channels)
-        elif tap in self.PHASE_MAP:
-            return self.filter_phase[tap].keep_channels(channels)
+        with self._get_route_lock():
+            self._ensure_capture_idle(eth_capture=eth_capture)
+            if tap in self.IQ_MAP:
+                return self.filter_iq[tap].keep_channels(channels)
+            elif tap in self.PHASE_MAP:
+                return self.filter_phase[tap].keep_channels(channels)
 
     def kept_channels(self, tap):
         if tap in self.IQ_MAP:
@@ -733,9 +970,14 @@ class CaptureHierarchy(DefaultHierarchy):
         potentially valid tap locations are the keys of CaptureHierarchy.IQ_MAP
         if buffer is None one will be allocated, if groups is None it will not be set
         """
+        if not getattr(self, 'has_pl_ddr', True):
+            raise CaptureNotSupported(
+                'Bulk PS-DDR IQ capture is disabled on NODDR/ETH_100G overlays '
+                '(HP0 4 GB/s ceiling); use select_100g_tap() with '
+                'eth_100g.eth_capture_pkt_0 over 100GbE.')
+        sample_rate_hz = 1e6 if tap_location == 'loiq' else 2e6
         if duration:
-            # n samples = t[ms] * 2e6[samples/sec]
-            n = int(np.floor(n * 2e-3 * 1e6))
+            n = int(np.floor(n * 1e-3 * sample_rate_hz))
 
         if n <= 0:
             raise ValueError('Must request at least 1 sample')
@@ -762,7 +1004,7 @@ class CaptureHierarchy(DefaultHierarchy):
 
         # NB this ignores the final bit from a non-128 multiple
         datavolume_mb = capture_bytes / 1024 ** 2
-        datarate_mbps = 32 * 512 * n_groups / 256
+        datarate_mbps = (32 * n_groups * sample_rate_hz) / (1024 ** 2)
         captime = datavolume_mb / datarate_mbps
 
         msg = (f"Capturing {format_bytes(capture_bytes)} of data @ {datarate_mbps:.1f} MiBps. "
@@ -883,14 +1125,16 @@ class CaptureHierarchy(DefaultHierarchy):
             # absorbed by sweep_acc_pinned_lag. Keyed to bitstream identity
             # (double_tap), not left always-on: on the fixed builds the
             # gateware forbids throwaway dumps entirely.
-            self._select_source('iqsweep')
-            self._frame_sweep_stream(acc)
-            if double_tap:
-                acc.start_point(2, MIN_DISCARD_FRAMES)
-                time.sleep(0.001)
-            self._capture('iqsweep', nbytes,
-                          buffer.device_address, armed=writing)
-            acc.start_point(n_frames, discard_frames)
+            with self._get_route_lock():
+                self._ensure_tapgate_enabled('iqsweep')
+                self._select_source('iqsweep')
+                self._frame_sweep_stream(acc)
+                if double_tap:
+                    acc.start_point(2, MIN_DISCARD_FRAMES)
+                    time.sleep(0.001)
+                self._capture('iqsweep', nbytes,
+                              buffer.device_address, armed=writing)
+                acc.start_point(n_frames, discard_frames)
             deadline = time.time() + timeout
             # Double-tap (gateware briefing 2026-08-11): on the paced s2t4/
             # s2t6 builds the upsizer traps each packet's closing beat pair
@@ -1063,6 +1307,11 @@ class CaptureHierarchy(DefaultHierarchy):
         required with memory sizes (i.e. will use 5x standard memory in PS DDR).
 
         """
+        if not getattr(self, 'has_pl_ddr', True):
+            raise CaptureNotSupported(
+                'Bulk PS-DDR ADC capture is disabled on NODDR/ETH_100G overlays '
+                '(HP0 4 GB/s ceiling vs 16 GB/s ADC stream); use '
+                'select_100g_tap("adc") with eth_100g.eth_capture_pkt_0 over 100GbE.')
         if complex and not wait:
             raise RuntimeError('Complex return not supported with immediate return.')
 
@@ -1175,6 +1424,10 @@ class CaptureHierarchy(DefaultHierarchy):
 
         Group semantics are those of FilterPhase.keep.
         """
+        if not getattr(self, 'has_pl_ddr', True):
+            raise CaptureNotSupported(
+                'Bulk PS-DDR phase capture is disabled on NODDR/ETH_100G overlays; '
+                'use select_100g_tap("filtphase") with eth_100g.eth_capture_pkt_0.')
         if self.filter_phase.get(tap_location, None) is None:
             raise CaptureNotSupported(
                 f'no phase capture tap {tap_location!r}; available: '

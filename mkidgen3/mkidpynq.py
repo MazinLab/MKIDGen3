@@ -44,6 +44,9 @@ def arm_fault(addr, nbytes, buffer_nbytes=None):
     nbytes = int(nbytes)
     if nbytes <= 0:
         return f'refusing to arm axis2mm for a {nbytes} byte transfer'
+    if addr % CAPTURE_BEAT_BYTES:
+        return (f'buffer address {addr:#x} is not {CAPTURE_BEAT_BYTES}-byte aligned; '
+                f'axis2mm clears the low 6 address bits and would write before the buffer')
     if nbytes % CAPTURE_BEAT_BYTES:
         return (f'transfer of {nbytes} B is not a whole number of '
                 f'{CAPTURE_BEAT_BYTES} B beats')

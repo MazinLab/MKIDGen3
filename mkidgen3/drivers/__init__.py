@@ -4,7 +4,7 @@ import logging
 from importlib import import_module
 
 __all__ = ['axiswitch', 'bintores', 'capture', 'ddc', 'dactable', 'axififo', 'rfdc', 'iqtransform',
-           'phasematch', 'triggerv2', 'ppssync', 'sweepacc', 'fftgain']
+           'phasematch', 'triggerv2', 'ppssync', 'sweepacc', 'fftgain', 'eth100g']
 
 try:
     import pynq as _pynq  # noqa: F401
@@ -36,7 +36,7 @@ def _import_failed(name, error):
 # are still imported. This was a single import statement inside
 # try/except: pass, which hid the failure and skipped every later module.
 for _name in ('axiswitch', 'bintores', 'capture', 'ddc', 'dactable', 'axififo', 'iqtransform', 'phasematch',
-              'rfdc', 'triggerv2', 'ppssync', 'sweepacc', 'fftgain'):
+              'rfdc', 'triggerv2', 'ppssync', 'sweepacc', 'fftgain', 'eth100g'):
     try:
         import_module(f'{__name__}.{_name}')
     except (OSError, ImportError) as _error:
